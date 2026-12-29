@@ -15,6 +15,7 @@ mod light;
 mod math;
 mod mesh;
 mod save;
+mod styling;
 mod track;
 mod world;
 

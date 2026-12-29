@@ -7,6 +7,7 @@
 //! капот, крыша и нос идут плавно, а не ломаной линией.
 use crate::light::Mat;
 use crate::math::*;
+use crate::styling;
 use std::f32::consts::PI;
 
 pub use crate::math::Rgb;
@@ -194,8 +195,25 @@ pub enum Role {
     Pillar,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Model {
+    Focus,
+    Cobalt,
+    Gt3000,
+    Evo9,
+    Z350,
+    Rx7,
+    Supra,
+    R34,
+    Sedan,
+    Hatch,
+    Van,
+    Truck,
+}
+
 #[derive(Clone)]
 pub struct CarSpec {
+    pub model: Model,
     pub name: &'static str,
     pub l: f32,
     pub w: f32,
@@ -208,21 +226,16 @@ pub struct CarSpec {
     /// станции салона: [z, y_крыши (NaN = по линии кузова), полуширина_крыши]
     pub cabin: Vec<[f32; 3]>,
     pub roles: Vec<Role>,
+    /// [x, y, ширина, высота] фар и фонарей (для ореолов света)
     pub head: [f32; 4],
-    pub grille: [f32; 3],
-    pub intake: [f32; 3],
-    pub plates: [f32; 2],
     pub tail: [f32; 4],
-    pub exh: [f32; 2],
+    /// [z, y] зеркал
     pub mirror: [f32; 2],
-    pub lip: [f32; 2],
-    pub wing: [f32; 4],
-    /// дополнительные тёмные детали (воздухозаборники): (центр, размер)
-    pub extras: Vec<([f32; 3], [f32; 3])>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn spec(
+    model: Model,
     name: &'static str,
     l: f32,
     w: f32,
@@ -233,17 +246,11 @@ fn spec(
     body: &[[f32; 6]],
     cabin: &[[f32; 3]],
     head: [f32; 4],
-    grille: [f32; 3],
-    intake: [f32; 3],
-    plates: [f32; 2],
     tail: [f32; 4],
-    exh: [f32; 2],
     mirror: [f32; 2],
-    lip: [f32; 2],
-    wing: [f32; 4],
-    extras: Vec<([f32; 3], [f32; 3])>,
 ) -> CarSpec {
     CarSpec {
+        model,
         name,
         l,
         w,
@@ -261,21 +268,15 @@ fn spec(
             Role::GlassTop,
         ],
         head,
-        grille,
-        intake,
-        plates,
         tail,
-        exh,
         mirror,
-        lip,
-        wing,
-        extras,
     }
 }
 
-/// Фургон/грузовик: без профиля, собираются из коробок.
-fn box_spec(name: &'static str, l: f32, w: f32, h: f32, wb: f32, track: f32, r: f32) -> CarSpec {
+/// Фургон/грузовик: без профиля, собираются отдельно.
+fn box_spec(model: Model, name: &'static str, l: f32, w: f32, h: f32, wb: f32, track: f32, r: f32) -> CarSpec {
     CarSpec {
+        model,
         name,
         l,
         w,
@@ -286,16 +287,9 @@ fn box_spec(name: &'static str, l: f32, w: f32, h: f32, wb: f32, track: f32, r: 
         body: Vec::new(),
         cabin: Vec::new(),
         roles: Vec::new(),
-        head: [0.0; 4],
-        grille: [0.0; 3],
-        intake: [0.0; 3],
-        plates: [0.0; 2],
-        tail: [0.0; 4],
-        exh: [0.0; 2],
+        head: [w * 0.34, 0.80, 0.32, 0.16],
+        tail: [w * 0.40, if model == Model::Van { 0.95 } else { 0.70 }, 0.14, 0.24],
         mirror: [0.0; 2],
-        lip: [0.0; 2],
-        wing: [0.0; 4],
-        extras: Vec::new(),
     }
 }
 
@@ -305,6 +299,7 @@ pub fn all_car_specs() -> Vec<CarSpec> {
     vec![
         // Ford Focus II hatchback (2005-2011)
         spec(
+            Model::Focus,
             "Ford Focus II Hatchback",
             4.34,
             1.84,
@@ -329,19 +324,13 @@ pub fn all_car_specs() -> Vec<CarSpec> {
                 [-1.62, 1.47, 0.70],
                 [-2.04, NA, 0.80],
             ],
-            [0.60, 0.68, 0.52, 0.13],
-            [0.56, 0.80, 0.13],
-            [0.36, 1.15, 0.13],
-            [0.40, 0.66],
-            [0.70, 0.86, 0.46, 0.20],
-            [0.55, 0.34],
+            [0.58, 0.64, 0.28, 0.12],
+            [0.66, 0.76, 0.24, 0.14],
             [0.85, 1.06],
-            [1.47, -1.66],
-            [1.00, -2.12, 1.45, 0.42],
-            vec![],
         ),
         // Chevrolet Cobalt SS Coupe (2008)
         spec(
+            Model::Cobalt,
             "Chevrolet Cobalt SS Coupe 2008",
             4.51,
             1.72,
@@ -361,24 +350,18 @@ pub fn all_car_specs() -> Vec<CarSpec> {
             &[
                 [0.95, NA, 0.78],
                 [-0.05, 1.38, 0.66],
-                [-0.50, 1.40, 0.66],
-                [-0.58, 1.40, 0.66],
-                [-1.05, 1.37, 0.65],
-                [-1.60, NA, 0.74],
+                [-0.80, 1.40, 0.66],
+                [-0.88, 1.40, 0.66],
+                [-1.20, 1.37, 0.65],
+                [-1.72, NA, 0.74],
             ],
-            [0.58, 0.68, 0.50, 0.12],
-            [0.56, 0.70, 0.13],
-            [0.34, 1.10, 0.13],
-            [0.40, 0.70],
-            [0.62, 0.88, 0.46, 0.16],
-            [0.50, 0.34],
+            [0.55, 0.64, 0.28, 0.12],
+            [0.55, 0.80, 0.24, 0.14],
             [0.50, 1.06],
-            [1.02, -2.05],
-            [1.02, -2.02, 1.46, 0.30],
-            vec![],
         ),
         // Mitsubishi 3000GT VR-4 (1991-1999)
         spec(
+            Model::Gt3000,
             "Mitsubishi 3000GT VR-4",
             4.59,
             1.84,
@@ -398,24 +381,18 @@ pub fn all_car_specs() -> Vec<CarSpec> {
             &[
                 [0.70, NA, 0.82],
                 [-0.15, 1.27, 0.68],
-                [-0.65, 1.26, 0.67],
-                [-0.75, 1.26, 0.67],
-                [-1.30, 1.18, 0.68],
-                [-1.95, NA, 0.78],
+                [-0.90, 1.26, 0.67],
+                [-0.98, 1.25, 0.67],
+                [-1.35, 1.18, 0.68],
+                [-2.00, NA, 0.78],
             ],
-            [0.60, 0.62, 0.56, 0.10],
-            [0.48, 0.70, 0.10],
-            [0.32, 1.20, 0.12],
-            [0.38, 0.70],
-            [0.62, 0.90, 0.56, 0.12],
-            [0.55, 0.30],
+            [0.60, 0.56, 0.28, 0.12],
+            [0.57, 0.79, 0.24, 0.14],
             [0.45, 1.00],
-            [1.00, -2.20],
-            [1.00, -2.15, 1.60, 0.30],
-            vec![([0.0, 0.985, 1.15], [0.9, 0.02, 0.34])],
         ),
         // Mitsubishi Lancer Evolution IX
         spec(
+            Model::Evo9,
             "Mitsubishi Lancer Evolution IX",
             4.49,
             1.77,
@@ -440,22 +417,13 @@ pub fn all_car_specs() -> Vec<CarSpec> {
                 [-1.05, 1.43, 0.67],
                 [-1.50, NA, 0.76],
             ],
-            [0.60, 0.70, 0.52, 0.12],
-            [0.56, 0.62, 0.15],
-            [0.36, 1.10, 0.15],
-            [0.40, 0.74],
-            [0.64, 0.90, 0.44, 0.16],
-            [0.52, 0.34],
+            [0.58, 0.65, 0.28, 0.12],
+            [0.62, 0.81, 0.24, 0.14],
             [0.85, 1.08],
-            [1.04, -2.10],
-            [1.04, -2.00, 1.62, 0.52],
-            vec![
-                ([-0.36, 0.995, 1.45], [0.22, 0.02, 0.55]),
-                ([0.36, 0.995, 1.45], [0.22, 0.02, 0.55]),
-            ],
         ),
         // Nissan 350Z
         spec(
+            Model::Z350,
             "Nissan 350Z",
             4.31,
             1.82,
@@ -475,24 +443,18 @@ pub fn all_car_specs() -> Vec<CarSpec> {
             &[
                 [0.80, NA, 0.82],
                 [-0.05, 1.30, 0.68],
-                [-0.45, 1.31, 0.68],
-                [-0.55, 1.31, 0.68],
-                [-1.15, 1.24, 0.68],
-                [-1.75, NA, 0.78],
+                [-0.82, 1.31, 0.68],
+                [-0.95, 1.30, 0.68],
+                [-1.20, 1.24, 0.68],
+                [-1.78, NA, 0.78],
             ],
-            [0.62, 0.68, 0.52, 0.14],
-            [0.52, 0.70, 0.12],
-            [0.34, 1.10, 0.13],
-            [0.38, 0.70],
-            [0.66, 0.90, 0.46, 0.14],
-            [0.50, 0.32],
+            [0.64, 0.62, 0.28, 0.12],
+            [0.64, 0.81, 0.24, 0.14],
             [0.45, 1.02],
-            [1.03, -2.10],
-            [1.03, -2.05, 1.50, 0.40],
-            vec![],
         ),
         // Mazda RX-7 FD3S
         spec(
+            Model::Rx7,
             "Mazda RX-7 (FD)",
             4.30,
             1.75,
@@ -512,24 +474,18 @@ pub fn all_car_specs() -> Vec<CarSpec> {
             &[
                 [0.65, NA, 0.78],
                 [-0.05, 1.22, 0.66],
-                [-0.55, 1.23, 0.66],
-                [-0.65, 1.23, 0.66],
-                [-1.20, 1.14, 0.66],
-                [-1.80, NA, 0.74],
+                [-0.85, 1.22, 0.66],
+                [-0.94, 1.21, 0.66],
+                [-1.22, 1.14, 0.66],
+                [-1.85, NA, 0.74],
             ],
-            [0.60, 0.60, 0.50, 0.10],
-            [0.46, 0.62, 0.10],
-            [0.32, 1.05, 0.12],
-            [0.38, 0.66],
-            [0.60, 0.84, 0.46, 0.12],
-            [0.50, 0.30],
+            [0.56, 0.51, 0.28, 0.12],
+            [0.51, 0.74, 0.24, 0.14],
             [0.40, 0.98],
-            [0.96, -2.10],
-            [0.96, -2.10, 1.60, 0.38],
-            vec![],
         ),
         // Toyota Supra (A80)
         spec(
+            Model::Supra,
             "Toyota Supra (A80)",
             4.51,
             1.81,
@@ -549,24 +505,18 @@ pub fn all_car_specs() -> Vec<CarSpec> {
             &[
                 [0.80, NA, 0.80],
                 [0.00, 1.26, 0.67],
-                [-0.50, 1.27, 0.67],
-                [-0.60, 1.27, 0.67],
-                [-1.15, 1.20, 0.67],
-                [-1.80, NA, 0.78],
+                [-0.85, 1.27, 0.67],
+                [-0.94, 1.26, 0.67],
+                [-1.22, 1.20, 0.67],
+                [-1.85, NA, 0.78],
             ],
-            [0.62, 0.64, 0.52, 0.11],
-            [0.50, 0.70, 0.11],
-            [0.32, 1.15, 0.12],
-            [0.38, 0.72],
-            [0.62, 0.90, 0.56, 0.14],
-            [0.50, 0.32],
+            [0.60, 0.65, 0.28, 0.12],
+            [0.52, 0.80, 0.24, 0.14],
             [0.40, 1.00],
-            [1.02, -2.15],
-            [1.02, -2.10, 1.72, 0.62],
-            vec![([0.0, 0.975, 1.50], [0.8, 0.02, 0.30])],
         ),
         // Nissan Skyline GT-R (R34)
         spec(
+            Model::R34,
             "Nissan Skyline GT-R (R34)",
             4.60,
             1.79,
@@ -586,24 +536,14 @@ pub fn all_car_specs() -> Vec<CarSpec> {
             &[
                 [0.95, NA, 0.81],
                 [0.10, 1.34, 0.68],
-                [-0.50, 1.36, 0.68],
-                [-0.60, 1.36, 0.68],
+                [-0.76, 1.36, 0.68],
+                [-0.85, 1.36, 0.68],
                 [-1.20, 1.34, 0.68],
-                [-1.65, NA, 0.77],
+                [-1.68, NA, 0.77],
             ],
-            [0.60, 0.70, 0.52, 0.14],
-            [0.52, 0.64, 0.15],
-            [0.36, 1.15, 0.15],
-            [0.42, 0.76],
-            [0.62, 0.88, 0.60, 0.13],
-            [0.56, 0.34],
+            [0.57, 0.65, 0.28, 0.12],
+            [0.55, 0.82, 0.24, 0.14],
             [0.50, 1.08],
-            [1.04, -2.12],
-            [1.04, -2.10, 1.60, 0.55],
-            vec![
-                ([-0.38, 0.995, 1.50], [0.28, 0.02, 0.50]),
-                ([0.38, 0.995, 1.50], [0.28, 0.02, 0.50]),
-            ],
         ),
     ]
 }
@@ -612,6 +552,7 @@ pub fn all_car_specs() -> Vec<CarSpec> {
 pub fn all_traffic_specs() -> Vec<CarSpec> {
     vec![
         spec(
+            Model::Sedan,
             "Sedan",
             4.60,
             1.78,
@@ -636,18 +577,12 @@ pub fn all_traffic_specs() -> Vec<CarSpec> {
                 [-1.00, 1.40, 0.67],
                 [-1.55, NA, 0.76],
             ],
-            [0.60, 0.68, 0.46, 0.12],
-            [0.56, 0.62, 0.12],
-            [0.36, 1.00, 0.12],
-            [0.40, 0.70],
-            [0.64, 0.88, 0.44, 0.14],
-            [0.55, 0.34],
+            [0.58, 0.62, 0.28, 0.12],
+            [0.59, 0.82, 0.24, 0.14],
             [0.60, 1.04],
-            [0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0],
-            vec![],
         ),
         spec(
+            Model::Hatch,
             "Hatchback",
             4.20,
             1.76,
@@ -672,19 +607,12 @@ pub fn all_traffic_specs() -> Vec<CarSpec> {
                 [-1.55, 1.42, 0.68],
                 [-1.98, NA, 0.78],
             ],
-            [0.58, 0.66, 0.46, 0.12],
-            [0.54, 0.60, 0.12],
-            [0.34, 1.00, 0.12],
-            [0.40, 0.66],
-            [0.64, 0.84, 0.42, 0.18],
-            [0.55, 0.34],
+            [0.57, 0.62, 0.28, 0.12],
+            [0.63, 0.74, 0.24, 0.14],
             [0.55, 1.04],
-            [0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0],
-            vec![],
         ),
-        box_spec("Van", 5.00, 1.95, 2.00, 3.20, 1.66, 0.34),
-        box_spec("Truck", 7.20, 2.40, 3.00, 4.50, 2.00, 0.45),
+        box_spec(Model::Van, "Van", 5.00, 1.95, 2.00, 3.20, 1.66, 0.34),
+        box_spec(Model::Truck, "Truck", 7.20, 2.40, 3.00, 4.50, 2.00, 0.45),
     ]
 }
 
@@ -801,16 +729,16 @@ fn body_stations(s: &CarSpec) -> Vec<[f32; 6]> {
         })
         .collect();
     let tip = |r: [f32; 6], dz: f32| -> [f32; 6] {
-        let yb2 = r[1] + (r[3] - r[1]) * 0.45;
-        let yt2 = r[3] - 0.05;
+        let yb2 = r[1] + (r[3] - r[1]) * 0.14;
+        let yt2 = r[3] - 0.035;
         let ym2 = yb2 + (yt2 - yb2) * 0.55;
-        [r[0] + dz, yb2, ym2, yt2, r[4] * 0.80, r[5] * 0.76]
+        [r[0] + dz, yb2, ym2, yt2, r[4] * 0.86, r[5] * 0.82]
     };
     let first = st[0];
     let last = st[st.len() - 1];
-    let mut out: Vec<[f32; 6]> = vec![tip(first, 0.13)];
+    let mut out: Vec<[f32; 6]> = vec![tip(first, 0.07)];
     out.extend(st.iter().cloned());
-    out.push(tip(last, -0.13));
+    out.push(tip(last, -0.07));
     out
 }
 
@@ -875,282 +803,6 @@ fn arches(b: &mut Builder, s: &CarSpec, st: &[[f32; 6]]) {
                 [0.01, 0.01, 0.015],
                 Mat::Plastic,
                 Some(v3(0.0, r, zc)),
-            );
-        }
-    }
-}
-
-fn details(b: &mut Builder, s: &CarSpec, st: &[[f32; 6]], rgb: Rgb, glow: Option<Rgb>) {
-    let zf = st[0][0];
-    let zr = st[st.len() - 1][0];
-    let front_white: Rgb = [1.0, 0.97, 0.84];
-    let front_lens: Rgb = [0.72, 0.82, 0.92];
-    let tail_red: Rgb = [0.82, 0.025, 0.045];
-    let tail_dark: Rgb = [0.20, 0.025, 0.035];
-    let chrome: Rgb = [0.48, 0.50, 0.53];
-    let black: Rgb = [0.018, 0.020, 0.026];
-
-    // Front fascia: dark grille, lower intake, and a narrow painted bumper.
-    b.boxed(
-        v3(0.0, s.grille[0], zf - 0.025),
-        v3(s.grille[1], s.grille[2], 0.075),
-        black,
-        Mat::Plastic,
-    );
-    // Thin horizontal grille vanes give the intake depth instead of a flat black patch.
-    let grille_rows = 4usize;
-    for k in 0..grille_rows {
-        let t = (k as f32 + 1.0) / (grille_rows as f32 + 1.0);
-        let y = s.grille[0] - s.grille[2] * 0.5 + s.grille[2] * t;
-        b.boxed(
-            v3(0.0, y, zf - 0.071),
-            v3(s.grille[1] * 0.90, 0.012, 0.012),
-            chrome,
-            Mat::Rim,
-        );
-    }
-    // Small central badge, lower intake and painted bumper lip.
-    b.boxed(
-        v3(0.0, s.grille[0], zf - 0.082),
-        v3(0.095, 0.075, 0.018),
-        chrome,
-        Mat::Rim,
-    );
-    b.boxed(
-        v3(0.0, s.intake[0], zf - 0.030),
-        v3(s.intake[1], s.intake[2], 0.075),
-        black,
-        Mat::Plastic,
-    );
-    b.boxed(
-        v3(0.0, s.intake[0] - s.intake[2] * 0.56, zf - 0.012),
-        v3(s.intake[1] * 0.88, 0.025, 0.09),
-        chrome,
-        Mat::Rim,
-    );
-    b.boxed(
-        v3(0.0, s.head[1] - s.head[3] * 0.90, zf - 0.018),
-        v3(s.w * 0.82, 0.055, 0.11),
-        rgb,
-        Mat::Paint,
-    );
-
-    // Separate headlamp lenses and inner projector details on both corners.
-    for &sx in &[-1.0_f32, 1.0] {
-        let hx = sx * s.head[0];
-        b.boxed(
-            v3(hx, s.head[1], zf - 0.045),
-            v3(s.head[2], s.head[3], 0.065),
-            front_lens,
-            Mat::Glass,
-        );
-        b.boxed(
-            v3(hx, s.head[1], zf - 0.082),
-            v3(s.head[2] * 0.72, s.head[3] * 0.48, 0.018),
-            front_white,
-            Mat::Emissive,
-        );
-        b.boxed(
-            v3(sx * s.intake[1] * 0.38, s.intake[0] + 0.015, zf - 0.075),
-            v3(0.12, 0.045, 0.018),
-            front_white,
-            Mat::Emissive,
-        );
-
-        // Side repeater and a subtle fender highlight above each wheel arch.
-        let repeater_z = s.wb * 0.36;
-        let repeater_x = sx * (interp(st, repeater_z, 4) + 0.018);
-        let repeater_y = interp(st, repeater_z, 2) + 0.015;
-        b.boxed(
-            v3(repeater_x, repeater_y, repeater_z),
-            v3(0.018, 0.035, 0.105),
-            [0.95, 0.48, 0.08],
-            Mat::Emissive,
-        );
-
-        // Tail lamps use a dark housing, a red lens, and a brighter brake strip.
-        let tx = sx * s.tail[0];
-        b.boxed(
-            v3(tx, s.tail[1], zr - 0.035),
-            v3(s.tail[2] * 1.10, s.tail[3] * 1.15, 0.065),
-            tail_dark,
-            Mat::Plastic,
-        );
-        b.boxed(
-            v3(tx, s.tail[1], zr - 0.075),
-            v3(s.tail[2], s.tail[3], 0.022),
-            tail_red,
-            Mat::Emissive,
-        );
-        b.boxed(
-            v3(tx, s.tail[1] + s.tail[3] * 0.18, zr - 0.089),
-            v3(s.tail[2] * 0.78, s.tail[3] * 0.18, 0.012),
-            [1.0, 0.12, 0.08],
-            Mat::Emissive,
-        );
-
-        // Mirrors, mirror glass, exhaust tips, and small parking sensors.
-        let (mz, my) = (s.mirror[0], s.mirror[1]);
-        let mx = interp(st, mz, 5) + 0.085;
-        b.boxed(v3(sx * mx, my, mz), v3(0.16, 0.10, 0.20), rgb, Mat::Paint);
-        b.boxed(
-            v3(sx * (mx + 0.012), my + 0.004, mz - 0.012),
-            v3(0.012, 0.062, 0.12),
-            front_lens,
-            Mat::Glass,
-        );
-        b.boxed(
-            v3(sx * s.exh[0], s.exh[1], zr - 0.015),
-            v3(0.12, 0.105, 0.13),
-            chrome,
-            Mat::Rim,
-        );
-        b.boxed(
-            v3(sx * s.exh[0], s.exh[1], zr - 0.088),
-            v3(0.075, 0.065, 0.018),
-            black,
-            Mat::Plastic,
-        );
-        for k in 0..2 {
-            let z = zf - 0.10 - k as f32 * 0.12;
-            b.boxed(
-                v3(sx * (s.w * 0.28), s.intake[0] - 0.02, z),
-                v3(0.035, 0.035, 0.018),
-                [0.12, 0.13, 0.14],
-                Mat::Plastic,
-            );
-        }
-    }
-
-    // Front and rear registration plates with a dark frame.
-    for &(z, y) in &[(zf - 0.075, s.plates[0]), (zr - 0.075, s.plates[1])] {
-        b.boxed(v3(0.0, y, z), v3(0.56, 0.13, 0.025), black, Mat::Plastic);
-        b.boxed(
-            v3(0.0, y, z + if z > 0.0 { -0.016 } else { 0.016 }),
-            v3(0.50, 0.095, 0.012),
-            [0.88, 0.90, 0.86],
-            Mat::Plastic,
-        );
-    }
-
-    // Door shut lines, handles, side skirts, and restrained trim on both sides.
-    let front_door_z = s.wb * 0.16;
-    let rear_door_z = -s.wb * 0.48;
-    for &sx in &[-1.0_f32, 1.0] {
-        for &z in &[front_door_z, rear_door_z] {
-            let x = sx * (interp(st, z, 4) + 0.012);
-            let y0 = interp(st, z, 1) + 0.12;
-            let y1 = interp(st, z, 3) - 0.08;
-            b.boxed(
-                v3(x, (y0 + y1) * 0.5, z),
-                v3(0.012, (y1 - y0).max(0.24), 0.014),
-                black,
-                Mat::Plastic,
-            );
-        }
-        for &z in &[s.wb * 0.12, -s.wb * 0.52] {
-            let x = sx * (interp(st, z, 4) + 0.02);
-            let y = interp(st, z, 2) + 0.04;
-            b.boxed(v3(x, y, z), v3(0.018, 0.028, 0.14), chrome, Mat::Rim);
-            b.boxed(
-                v3(x + sx * 0.009, y, z),
-                v3(0.012, 0.014, 0.09),
-                black,
-                Mat::Plastic,
-            );
-        }
-        let skirt_x = sx * (s.w * 0.465);
-        b.boxed(
-            v3(skirt_x, 0.285, -0.02),
-            v3(0.055, 0.085, s.wb * 0.80),
-            [rgb[0] * 0.72, rgb[1] * 0.72, rgb[2] * 0.72],
-            Mat::Paint,
-        );
-        b.boxed(
-            v3(sx * (s.w * 0.468), 0.43, 0.0),
-            v3(0.018, 0.018, s.wb * 0.74),
-            chrome,
-            Mat::Rim,
-        );
-
-        // Fuel flap on the rear quarter, aligned to the body surface.
-        let fuel_z = -s.wb * 0.72;
-        let fuel_x = sx * (interp(st, fuel_z, 4) + 0.014);
-        let fuel_y = interp(st, fuel_z, 2) + 0.10;
-        b.boxed(
-            v3(fuel_x, fuel_y, fuel_z),
-            v3(0.012, 0.15, 0.19),
-            [rgb[0] * 0.88, rgb[1] * 0.88, rgb[2] * 0.88],
-            Mat::Paint,
-        );
-    }
-
-    // Windscreen wipers, rear diffuser, and model-specific vents/spoilers.
-    for &sx in &[-1.0_f32, 1.0] {
-        b.boxed(
-            v3(sx * 0.20, interp(st, 0.78, 3) + 0.015, 0.77),
-            v3(0.025, 0.018, 0.42),
-            black,
-            Mat::Plastic,
-        );
-        b.boxed(
-            v3(sx * 0.22, 0.31, zr + 0.012),
-            v3(0.16, 0.035, 0.05),
-            black,
-            Mat::Plastic,
-        );
-    }
-    b.boxed(
-        v3(0.0, 0.30, zr - 0.015),
-        v3(s.w * 0.68, 0.08, 0.07),
-        black,
-        Mat::Plastic,
-    );
-    for (k, (c, size)) in s.extras.iter().enumerate() {
-        let _ = k;
-        b.boxed(
-            v3(c[0], c[1], c[2]),
-            v3(size[0], size[1], size[2]),
-            black,
-            Mat::Plastic,
-        );
-    }
-    if let Some(g) = glow {
-        for &sx in &[-1.0_f32, 1.0] {
-            b.boxed(
-                v3(sx * (interp(st, 0.0, 4) + 0.015), st[0][1] + 0.18, 0.0),
-                v3(0.045, 0.045, s.wb * 0.78),
-                g,
-                Mat::Emissive,
-            );
-        }
-    }
-}
-
-fn spoiler(b: &mut Builder, s: &CarSpec, rgb: Rgb, kind: u8) {
-    if kind == 1 {
-        let (y, z) = (s.lip[0], s.lip[1]);
-        b.boxed(
-            v3(0.0, y + 0.04, z),
-            v3(s.w * 0.78, 0.05, 0.26),
-            rgb,
-            Mat::Paint,
-        );
-    } else if kind == 2 {
-        let (y, z, span, h) = (s.wing[0], s.wing[1], s.wing[2], s.wing[3]);
-        b.boxed(v3(0.0, y + h, z), v3(span, 0.06, 0.42), DARK, Mat::Plastic);
-        for &sx in [-1.0f32, 1.0].iter() {
-            b.boxed(
-                v3(sx * span * 0.32, y + h / 2.0, z),
-                v3(0.06, h, 0.10),
-                DARK,
-                Mat::Plastic,
-            );
-            b.boxed(
-                v3(sx * span / 2.0, y + h, z),
-                v3(0.04, 0.20, 0.46),
-                rgb,
-                Mat::Paint,
             );
         }
     }
@@ -1258,9 +910,20 @@ pub fn build_body(s: &CarSpec, rgb: Rgb, glow: Option<Rgb>, spoiler_kind: u8) ->
     }
 
     arches(&mut b, s, &st);
-    details(&mut b, s, &st, rgb, glow);
+    styling::dress(&mut b, s, &st, rgb);
     if spoiler_kind > 0 {
-        spoiler(&mut b, s, rgb, spoiler_kind);
+        styling::spoiler(&mut b, s, &st, rgb, spoiler_kind);
+    }
+    // неоновая подсветка порогов
+    if let Some(g) = glow {
+        for &sx in &[-1.0_f32, 1.0] {
+            b.boxed(
+                v3(sx * (interp(&st, 0.0, 4) + 0.015), st[0][1] + 0.12, 0.0),
+                v3(0.045, 0.045, s.wb * 0.60),
+                g,
+                Mat::Emissive,
+            );
+        }
     }
     b.polys
 }
@@ -1517,59 +1180,11 @@ pub fn build_traffic(s: &CarSpec, kind: usize, rgb: Rgb) -> Vec<Poly> {
         polys = build_body(s, rgb, None, 0);
     } else {
         let mut b = Builder::new();
-        let (l, w) = (s.l, s.w);
-        let hl = l / 2.0;
         if kind == 2 {
-            b.boxed(v3(0.0, 1.15, 0.0), v3(w, 1.75, l), rgb, Mat::Paint);
-            b.boxed(
-                v3(0.0, 1.55, hl - 0.02),
-                v3(w - 0.2, 0.62, 0.10),
-                GLASS,
-                Mat::Glass,
-            );
-            for &sx in [-1.0f32, 1.0].iter() {
-                b.boxed(
-                    v3(sx * (w / 2.0), 1.55, hl - 0.85),
-                    v3(0.04, 0.55, 1.0),
-                    GLASS,
-                    Mat::Glass,
-                );
-            }
+            styling::van(&mut b, s, rgb);
         } else {
-            b.boxed(v3(0.0, 1.05, hl - 1.2), v3(w, 1.70, 2.4), rgb, Mat::Paint);
-            b.boxed(
-                v3(0.0, 1.50, hl - 0.02),
-                v3(w - 0.2, 0.65, 0.10),
-                GLASS,
-                Mat::Glass,
-            );
-            b.boxed(
-                v3(0.0, 1.80, -1.25),
-                v3(w, 2.50, l - 2.5),
-                [0.84, 0.84, 0.86],
-                Mat::Paint,
-            );
+            styling::truck(&mut b, s, rgb);
         }
-        b.boxed(
-            v3(0.0, 0.50, 0.0),
-            v3(w - 0.4, 0.30, l - 0.6),
-            DARK,
-            Mat::Plastic,
-        );
-        for &sx in [-1.0f32, 1.0].iter() {
-            b.boxed(
-                v3(sx * w * 0.32, 0.72, hl),
-                v3(0.36, 0.14, 0.08),
-                [1.0, 0.96, 0.80],
-                Mat::Emissive,
-            );
-        }
-        b.boxed(
-            v3(0.0, 0.85, -hl),
-            v3(w * 0.7, 0.14, 0.08),
-            [0.6, 0.08, 0.10],
-            Mat::Emissive,
-        );
         polys = b.polys;
     }
     let spots: Vec<V3> = if !s.body.is_empty() {
