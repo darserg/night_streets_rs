@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), allow(dead_code))]
 //! Процедурные модели реальных автомобилей: плавные кузова с нормалями.
 //!
 //! Модуль не зависит от движка. Возвращает полигоны с позицией, нормалью,
@@ -8,6 +9,7 @@
 use crate::light::Mat;
 use crate::math::*;
 use crate::styling;
+#[cfg(test)]
 use std::f32::consts::PI;
 
 pub use crate::math::Rgb;
@@ -781,38 +783,10 @@ fn cabin_stations(s: &CarSpec, st: &[[f32; 6]]) -> Vec<[f32; 3]> {
     out
 }
 
-fn arches(b: &mut Builder, s: &CarSpec, st: &[[f32; 6]]) {
-    let r = s.r;
-    for &sx in [-1.0f32, 1.0].iter() {
-        for &zc in [s.wb / 2.0, -s.wb / 2.0].iter() {
-            let w = interp(st, zc, 4);
-            let yb = interp(st, zc, 1);
-            let ym = interp(st, zc, 2);
-            let mut pts: Vec<V3> = Vec::new();
-            for k in 0..20 {
-                let a = 2.0 * PI * (k as f32) / 20.0;
-                let y = r + (r + 0.07) * a.sin();
-                pts.push(v3(
-                    sx * (w + 0.004),
-                    y.min(ym - 0.03).max(yb),
-                    zc + (r + 0.07) * a.cos(),
-                ));
-            }
-            b.flat(
-                &pts,
-                [0.01, 0.01, 0.015],
-                Mat::Plastic,
-                Some(v3(0.0, r, zc)),
-            );
-        }
-    }
-}
-
-/// Полигоны кузова реальной модели (без колёс).
-/// `spoiler_kind`: 0 нет, 1 лёгкий, 2 GT-крыло.
-pub fn build_body(s: &CarSpec, rgb: Rgb, glow: Option<Rgb>, spoiler_kind: u8) -> Vec<Poly> {
+/// Исходная геометрия модели группами: из неё Blender (`tools/blender`) делает high-poly меши.
+pub fn build_source(s: &CarSpec, rgb: Rgb) -> Vec<(&'static str, Vec<Poly>)> {
     let mut b = Builder::new();
-    let st = densify(&body_stations(s), 0.28);
+    let st = densify(&body_stations(s), 0.07);
     let rings: Vec<Vec<V3>> = st.iter().map(|r| body_ring(r)).collect();
     let hints: Vec<V3> = st
         .iter()
@@ -852,6 +826,8 @@ pub fn build_body(s: &CarSpec, rgb: Rgb, glow: Option<Rgb>, spoiler_kind: u8) ->
         Some(v3(hints[last].x, hints[last].y, hints[last].z + 1.0)),
     );
 
+    let shell = std::mem::take(&mut b.polys);
+
     // салон: борта (стекло/рейка), крыша, лобовое и заднее стекло
     let cab = cabin_stations(s, &st);
     let mut crings: Vec<Vec<V3>> = Vec::new();
@@ -887,6 +863,8 @@ pub fn build_body(s: &CarSpec, rgb: Rgb, glow: Option<Rgb>, spoiler_kind: u8) ->
     };
     b.grid(&crings, &chints, &cab_f);
 
+    let cabin = std::mem::take(&mut b.polys);
+
     // Slim window surrounds and pillars sit on the side glazing and make the
     // windscreen/cabin read as separate glass panels rather than one dark blob.
     for &sx in &[-1.0_f32, 1.0] {
@@ -909,218 +887,24 @@ pub fn build_body(s: &CarSpec, rgb: Rgb, glow: Option<Rgb>, spoiler_kind: u8) ->
         }
     }
 
-    arches(&mut b, s, &st);
     styling::dress(&mut b, s, &st, rgb);
-    if spoiler_kind > 0 {
-        styling::spoiler(&mut b, s, &st, rgb, spoiler_kind);
-    }
+    let detail = std::mem::take(&mut b.polys);
+    styling::spoiler(&mut b, s, &st, rgb, 1);
+    let sp1 = std::mem::take(&mut b.polys);
+    styling::spoiler(&mut b, s, &st, rgb, 2);
+    let sp2 = std::mem::take(&mut b.polys);
     // неоновая подсветка порогов
-    if let Some(g) = glow {
-        for &sx in &[-1.0_f32, 1.0] {
-            b.boxed(
-                v3(sx * (interp(&st, 0.0, 4) + 0.015), st[0][1] + 0.12, 0.0),
-                v3(0.045, 0.045, s.wb * 0.60),
-                g,
-                Mat::Emissive,
-            );
-        }
+    for &sx in &[-1.0_f32, 1.0] {
+        b.boxed(v3(sx * (interp(&st, 0.0, 4) + 0.015), st[0][1] + 0.12, 0.0), v3(0.045, 0.045, s.wb * 0.60), rgb, Mat::Emissive);
     }
-    b.polys
-}
-
-// ----------------------------- колёса -----------------------------
-
-fn pv(p: V3, n: V3, c: Rgb, m: Mat) -> PV {
-    PV { p, n, c, m }
-}
-
-/// Колесо в локальных координатах (начало - центр колеса, x - поперёк машины).
-/// `style`: 0 диск, 1 спицы, 2 турбина.
-pub fn wheel_polys(s: &CarSpec, sx: f32, rim: Rgb, style: u8) -> Vec<Poly> {
-    let r = s.r;
-    let half_width = 0.115_f32;
-    let segments = 48usize;
-    let mut polys = Vec::new();
-
-    // Rounded tire carcass with a subtle tread surface.
-    for k in 0..segments {
-        let a0 = 2.0 * PI * k as f32 / segments as f32;
-        let a1 = 2.0 * PI * (k + 1) as f32 / segments as f32;
-        let n0 = v3(0.0, a0.cos(), a0.sin());
-        let n1 = v3(0.0, a1.cos(), a1.sin());
-        let point = |a: f32, x: f32, radius: f32| v3(x, a.cos() * radius, a.sin() * radius);
-        polys.push(Poly {
-            v: vec![
-                pv(point(a0, -half_width, r), n0, TIRE, Mat::Tire),
-                pv(point(a0, half_width, r), n0, TIRE, Mat::Tire),
-                pv(point(a1, half_width, r), n1, TIRE, Mat::Tire),
-                pv(point(a1, -half_width, r), n1, TIRE, Mat::Tire),
-            ],
-        });
-        // Fine tread grooves around the shoulder, represented as narrow dark strips.
-        if k % 2 == 0 {
-            let mid = (a0 + a1) * 0.5;
-            let p0 = point(mid, -half_width * 0.98, r * 0.985);
-            let p1 = point(mid, half_width * 0.98, r * 0.985);
-            let p2 = point(mid + 0.012, half_width * 0.98, r * 0.985);
-            let p3 = point(mid + 0.012, -half_width * 0.98, r * 0.985);
-            polys.push(Poly {
-                v: vec![
-                    pv(p0, n0, [0.025, 0.025, 0.03], Mat::Tire),
-                    pv(p1, n0, [0.025, 0.025, 0.03], Mat::Tire),
-                    pv(p2, n1, [0.025, 0.025, 0.03], Mat::Tire),
-                    pv(p3, n1, [0.025, 0.025, 0.03], Mat::Tire),
-                ],
-            });
-        }
-    }
-
-    // Sidewall faces and a subtle raised sidewall ring.
-    for &side in &[-1.0_f32, 1.0] {
-        let face: Vec<PV> = (0..segments)
-            .map(|k| {
-                let a = 2.0 * PI * k as f32 / segments as f32;
-                pv(
-                    v3(side * half_width, a.cos() * r, a.sin() * r),
-                    v3(side, 0.0, 0.0),
-                    [0.045, 0.045, 0.052],
-                    Mat::Tire,
-                )
-            })
-            .collect();
-        polys.push(Poly { v: face });
-        let side_ring: Vec<PV> = (0..segments)
-            .map(|k| {
-                let a = 2.0 * PI * k as f32 / segments as f32;
-                pv(
-                    v3(
-                        side * (half_width + 0.001),
-                        a.cos() * r * 0.84,
-                        a.sin() * r * 0.84,
-                    ),
-                    v3(side, 0.0, 0.0),
-                    [0.075, 0.075, 0.08],
-                    Mat::Tire,
-                )
-            })
-            .collect();
-        polys.push(Poly { v: side_ring });
-    }
-
-    // Brake rotor behind the alloy wheel, followed by the rim barrel and spokes.
-    let face_x = sx * (half_width + 0.006);
-    let circle = |offset: f32, radius: f32, colour: Rgb, material: Mat| -> Poly {
-        Poly {
-            v: (0..segments)
-                .map(|k| {
-                    let a = 2.0 * PI * k as f32 / segments as f32;
-                    pv(
-                        v3(
-                            sx * (half_width + offset),
-                            a.cos() * radius,
-                            a.sin() * radius,
-                        ),
-                        v3(sx, 0.0, 0.0),
-                        colour,
-                        material,
-                    )
-                })
-                .collect(),
-        }
-    };
-    let outer_r = r * 0.79;
-    polys.push(circle(0.004, outer_r, [0.025, 0.027, 0.032], Mat::Plastic));
-    polys.push(circle(0.008, outer_r * 0.90, [0.30, 0.31, 0.33], Mat::Rim));
-    polys.push(circle(
-        0.010,
-        outer_r * 0.83,
-        [0.055, 0.058, 0.065],
-        Mat::Plastic,
-    ));
-
-    // A visible brake caliper near the upper rear quadrant of the rotor.
-    let caliper_x = sx * (half_width + 0.013);
-    let caliper = [
-        v3(caliper_x, -outer_r * 0.40, outer_r * 0.18),
-        v3(caliper_x, -outer_r * 0.12, outer_r * 0.18),
-        v3(caliper_x, -outer_r * 0.08, outer_r * 0.52),
-        v3(caliper_x, -outer_r * 0.38, outer_r * 0.52),
-    ];
-    polys.push(Poly {
-        v: caliper
-            .iter()
-            .map(|&p| pv(p, v3(sx, 0.0, 0.0), [0.68, 0.07, 0.035], Mat::Paint))
-            .collect(),
-    });
-
-    if style == 0 {
-        polys.push(circle(0.014, outer_r * 0.74, rim, Mat::Rim));
-        polys.push(circle(
-            0.018,
-            outer_r * 0.38,
-            [rim[0] * 0.68, rim[1] * 0.68, rim[2] * 0.68],
-            Mat::Rim,
-        ));
-    } else {
-        polys.push(circle(0.014, outer_r * 0.94, rim, Mat::Rim));
-        polys.push(circle(
-            0.018,
-            outer_r * 0.84,
-            [0.025, 0.027, 0.032],
-            Mat::Plastic,
-        ));
-        let spoke_count = if style == 1 { 5 } else { 10 };
-        let thickness = if style == 1 { 0.047_f32 } else { 0.024_f32 };
-        let x = sx * (half_width + 0.023);
-        for k in 0..spoke_count {
-            let a = 2.0 * PI * k as f32 / spoke_count as f32;
-            let (ca, sa) = (a.cos(), a.sin());
-            let inner = outer_r * 0.16;
-            let outer = outer_r * 0.82;
-            let (nx, ny) = (-sa * thickness, ca * thickness);
-            let pts = [
-                v3(x, ca * inner + nx, sa * inner + ny),
-                v3(x, ca * inner - nx, sa * inner - ny),
-                v3(x, ca * outer - nx * 0.45, sa * outer - ny * 0.45),
-                v3(x, ca * outer + nx * 0.45, sa * outer + ny * 0.45),
-            ];
-            polys.push(Poly {
-                v: pts
-                    .iter()
-                    .map(|&p| pv(p, v3(sx, 0.0, 0.0), rim, Mat::Rim))
-                    .collect(),
-            });
-        }
-    }
-
-    // Hub and five lug nuts, placed around the centre rather than stacked on it.
-    polys.push(circle(0.027, outer_r * 0.16, [0.12, 0.13, 0.15], Mat::Rim));
-    let nut_x = face_x + sx * 0.025;
-    for k in 0..5 {
-        let a = 2.0 * PI * k as f32 / 5.0;
-        let cy = a.cos() * outer_r * 0.24;
-        let cz = a.sin() * outer_r * 0.24;
-        let rr = outer_r * 0.035;
-        let pts = [
-            v3(nut_x, cy + rr, cz),
-            v3(nut_x, cy - rr * 0.5, cz + rr * 0.87),
-            v3(nut_x, cy - rr * 0.5, cz - rr * 0.87),
-        ];
-        polys.push(Poly {
-            v: pts
-                .iter()
-                .map(|&p| pv(p, v3(sx, 0.0, 0.0), [0.72, 0.73, 0.75], Mat::Rim))
-                .collect(),
-        });
-    }
-    polys
+    vec![("shell", shell), ("cabin", cabin), ("detail", detail), ("sp1", sp1), ("sp2", sp2), ("glow", b.polys)]
 }
 
 /// Центры колёс. Внешняя грань диска выступает за кузов на ~2 см,
 /// чтобы колесо было видно в арке.
 pub fn wheel_positions(s: &CarSpec) -> Vec<V3> {
     let dense: Option<Vec<[f32; 6]>> = if !s.body.is_empty() {
-        Some(densify(&body_stations(s), 0.28))
+        Some(densify(&body_stations(s), 0.07))
     } else {
         None
     };
@@ -1136,84 +920,4 @@ pub fn wheel_positions(s: &CarSpec) -> Vec<V3> {
         }
     }
     out
-}
-
-fn simple_wheel(r: f32, sx: f32) -> Vec<Poly> {
-    let n = 12usize;
-    let hw = 0.115f32;
-    let mut polys: Vec<Poly> = Vec::new();
-    for k in 0..n {
-        let a0 = 2.0 * PI * (k as f32) / (n as f32);
-        let a1 = 2.0 * PI * ((k + 1) as f32) / (n as f32);
-        let n0 = v3(0.0, a0.cos(), a0.sin());
-        let n1 = v3(0.0, a1.cos(), a1.sin());
-        let p = |a: f32, x: f32| v3(x, a.cos() * r, a.sin() * r);
-        polys.push(Poly {
-            v: vec![
-                pv(p(a0, -hw), n0, TIRE, Mat::Tire),
-                pv(p(a0, hw), n0, TIRE, Mat::Tire),
-                pv(p(a1, hw), n1, TIRE, Mat::Tire),
-                pv(p(a1, -hw), n1, TIRE, Mat::Tire),
-            ],
-        });
-    }
-    let v: Vec<PV> = (0..n)
-        .map(|k| {
-            let a = 2.0 * PI * (k as f32) / (n as f32);
-            pv(
-                v3(sx * (hw + 0.004), a.cos() * r * 0.62, a.sin() * r * 0.62),
-                v3(sx, 0.0, 0.0),
-                [0.55, 0.55, 0.58],
-                Mat::Rim,
-            )
-        })
-        .collect();
-    polys.push(Poly { v });
-    polys
-}
-
-/// Гражданская машина целиком (кузов + неподвижные колёса), без тюнинга.
-/// `kind`: 0 седан, 1 хэтчбек, 2 фургон, 3 грузовик.
-pub fn build_traffic(s: &CarSpec, kind: usize, rgb: Rgb) -> Vec<Poly> {
-    let mut polys: Vec<Poly>;
-    if !s.body.is_empty() {
-        polys = build_body(s, rgb, None, 0);
-    } else {
-        let mut b = Builder::new();
-        if kind == 2 {
-            styling::van(&mut b, s, rgb);
-        } else {
-            styling::truck(&mut b, s, rgb);
-        }
-        polys = b.polys;
-    }
-    let spots: Vec<V3> = if !s.body.is_empty() {
-        wheel_positions(s)
-    } else {
-        let zs: Vec<f32> = if kind == 2 {
-            vec![1.6, -1.6]
-        } else {
-            vec![2.4, -1.6, -2.6]
-        };
-        let half = s.w / 2.0 - 0.103;
-        let mut v = Vec::new();
-        for &sx in [-1.0f32, 1.0].iter() {
-            for &z in zs.iter() {
-                v.push(v3(sx * half, s.r, z));
-            }
-        }
-        v
-    };
-    for p in spots.iter() {
-        let sx = if p.x > 0.0 { 1.0 } else { -1.0 };
-        // Use the same detailed wheel assembly for traffic vehicles too.
-        let wheel_style = if kind == 3 { 0 } else { 1 };
-        let wheel_rim: Rgb = if kind == 3 {
-            [0.42, 0.43, 0.45]
-        } else {
-            [0.62, 0.63, 0.65]
-        };
-        polys.extend(translate(&wheel_polys(s, sx, wheel_rim, wheel_style), *p));
-    }
-    polys
 }

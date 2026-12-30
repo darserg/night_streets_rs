@@ -2,13 +2,16 @@
 use macroquad::prelude::*;
 
 use crate::car::*;
-use crate::carmodels::{self, build_body, build_traffic, wheel_polys, wheel_positions, CarSpec, Rgb};
+use crate::carmodels::{self, wheel_positions, CarSpec, Rgb};
+use crate::gpu::{self, Geo, Model, Renderer, Uniforms};
+use macroquad::camera::Camera;
+use std::collections::HashMap;
 use crate::light::*;
 use crate::math::*;
-use crate::mesh::{Chunk, ChunkBuilder};
+use crate::mesh::Chunk;
 use crate::save::Save;
 use crate::track::*;
-use crate::world::{build_world, Lamp};
+use crate::world::{build_world, Lamp, Prop};
 use std::f32::consts::PI;
 
 const PAYOUT: [i32; 4] = [3000, 2000, 1200, 600];
@@ -38,11 +41,35 @@ struct StaticMesh {
     radius: f32,
 }
 
-struct CarModel {
-    body: Vec<Chunk>,
-    wheel_l: Vec<Chunk>,
-    wheel_r: Vec<Chunk>,
+/// Меши одной модели машины (общие для всех машин этого типа).
+struct CarGpu {
+    body: Model,
+    lod: Model,
+    spoiler: [Option<Model>; 2],
+    glow: Option<Model>,
     wheels: Vec<V3>,
+    r: f32,
+}
+
+/// Как нарисовать машину: положение и тюнинг.
+struct Pose {
+    pos: V3,
+    heading: f32,
+    roll: f32,
+    spin: f32,
+    body: Rgb,
+    rim: Rgb,
+    glow: Option<Rgb>,
+    spoiler: u8,
+    wheel: usize,
+}
+
+/// Склеенный кусок статичного мира и дальность его видимости.
+struct Scenery {
+    model: Model,
+    /// упрощённая версия для дальних кварталов
+    far: Option<Model>,
+    range: f32,
 }
 
 // ----------------------------- вспомогательное -----------------------------
@@ -62,7 +89,7 @@ fn fmt_time(t: f32) -> String {
     format!("{}:{:05.2}", m, t - (m as f32) * 60.0)
 }
 
-fn make_static(chunks: &[Chunk], tex: Option<&Texture2D>) -> Vec<StaticMesh> {
+fn make_static(chunks: &[Chunk]) -> Vec<StaticMesh> {
     chunks
         .iter()
         .map(|c| {
@@ -72,7 +99,7 @@ fn make_static(chunks: &[Chunk], tex: Option<&Texture2D>) -> Vec<StaticMesh> {
                 .map(|v| Vertex::new(-v.p[0], v.p[1], v.p[2], v.uv[0], v.uv[1], col4(v.c)))
                 .collect();
             StaticMesh {
-                mesh: Mesh { vertices, indices: c.idx.clone(), texture: tex.cloned() },
+                mesh: Mesh { vertices, indices: c.idx.clone(), texture: None },
                 center: c.center,
                 radius: c.radius,
             }
@@ -80,53 +107,104 @@ fn make_static(chunks: &[Chunk], tex: Option<&Texture2D>) -> Vec<StaticMesh> {
         .collect()
 }
 
-/// Текстура окон 128x128: четыре квадранта по 64x64, в каждом сетка окон 8x8.
-fn make_window_texture() -> Texture2D {
-    let (w, h) = (128usize, 128usize);
-    let mut bytes = vec![0u8; w * h * 4];
-    for px in bytes.chunks_mut(4) {
-        px[0] = 10;
-        px[1] = 12;
-        px[2] = 26;
-        px[3] = 255;
+fn load_car(id: &str, spec: &CarSpec, kind: usize) -> CarGpu {
+    let groups = gpu::load(&format!("{id}.nsm"));
+    let model = |n: &str| groups.get(n).and_then(Model::new);
+    CarGpu {
+        body: model("body").expect("в меше нет кузова"),
+        lod: model("lod").expect("в меше нет упрощённого кузова"),
+        spoiler: [model("sp1"), model("sp2")],
+        glow: model("glow"),
+        wheels: if spec.body.is_empty() { box_wheels(spec, kind) } else { wheel_positions(spec) },
+        r: spec.r,
     }
-    let mut rng = Rng::new(3);
-    let palette: [[u8; 3]; 4] = [[255, 220, 140], [140, 200, 255], [255, 220, 170], [220, 240, 220]];
-    for qy in 0..2usize {
-        for qx in 0..2usize {
-            for gy in 0..8usize {
-                for gx in 0..8usize {
-                    if !rng.chance(0.4) {
-                        continue;
-                    }
-                    let col = palette[rng.int(0, 4) as usize];
-                    for dy in 2..6usize {
-                        for dx in 2..6usize {
-                            let x = qx * 64 + gx * 8 + dx;
-                            let y = qy * 64 + gy * 8 + dy;
-                            let i = (y * w + x) * 4;
-                            bytes[i] = col[0];
-                            bytes[i + 1] = col[1];
-                            bytes[i + 2] = col[2];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let tex = Texture2D::from_rgba8(w as u16, h as u16, &bytes);
-    tex.set_filter(FilterMode::Nearest);
-    tex
 }
 
-fn build_car_model(spec: &CarSpec, look: &Look) -> CarModel {
-    let mut cb = ChunkBuilder::new();
-    cb.polys(&build_body(spec, look.body, look.glow, look.spoiler));
-    let mut wl = ChunkBuilder::new();
-    wl.polys(&wheel_polys(spec, -1.0, look.rim, look.rimstyle));
-    let mut wr = ChunkBuilder::new();
-    wr.polys(&wheel_polys(spec, 1.0, look.rim, look.rimstyle));
-    CarModel { body: cb.finish(), wheel_l: wl.finish(), wheel_r: wr.finish(), wheels: wheel_positions(spec) }
+/// Колёса фургона (kind 2) и грузовика (kind 3).
+fn box_wheels(spec: &CarSpec, kind: usize) -> Vec<V3> {
+    let zs: &[f32] = if kind == 2 { &[1.6, -1.6] } else { &[2.4, -1.6, -2.6] };
+    let half = spec.w / 2.0 - 0.103;
+    zs.iter().flat_map(|&z| [v3(-half, spec.r, z), v3(half, spec.r, z)]).collect()
+}
+
+/// Расставить объекты и склеить их в куски по клеткам 120 м; свет фонарей запекается в цвет.
+fn build_scenery(props: &[Prop], lib: &HashMap<String, Geo>, lamps: &[V3]) -> Vec<Scenery> {
+    let near = merge_props(props, lib, lamps, "");
+    let mut far = merge_props(props, lib, lamps, "_lo");
+    near.into_iter()
+        .filter_map(|(key, geo)| {
+            let model = Model::new(&geo)?;
+            let tower = key.2;
+            // ключи совпадают: упрощённые меши есть только у башен
+            let far = far.remove(&key).filter(|_| tower).and_then(|g| Model::new(&g));
+            Some(Scenery { model, far, range: if tower { 1000.0 } else { 450.0 } })
+        })
+        .collect()
+}
+
+fn merge_props(props: &[Prop], lib: &HashMap<String, Geo>, lamps: &[V3], suffix: &str) -> HashMap<(i32, i32, bool), Geo> {
+    let mut cells: HashMap<(i32, i32, bool), Geo> = HashMap::new();
+    for p in props.iter() {
+        let Some(g) = lib.get(&format!("{}{suffix}", p.name)).or_else(|| lib.get(p.name)) else { continue };
+        if !suffix.is_empty() && !p.name.starts_with("tower") {
+            continue;
+        }
+        let tower = p.name.starts_with("tower");
+        let near: Vec<V3> = lamps.iter().cloned().filter(|l| (*l - p.pos).len() < LAMP_R + 45.0).collect();
+        let key = ((p.pos.x / 120.0).floor() as i32, (p.pos.z / 120.0).floor() as i32, tower);
+        let out = cells.entry(key).or_default();
+        let base = out.v.len() as u32;
+        let (c, s) = (p.yaw.cos(), p.yaw.sin());
+        let turn = |v: V3| v3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+        for v in g.v.iter() {
+            let pos = turn(v3(v.pos[0] * p.scale.x, v.pos[1] * p.scale.y, v.pos[2] * p.scale.z)) + p.pos;
+            let n = turn(v3(v.nm[0] / p.scale.x, v.nm[1] / p.scale.y, v.nm[2] / p.scale.z)).norm();
+            let mut albedo = [v.col[0], v.col[1], v.col[2]];
+            if v.col[3] as u8 == gpu::T_WINDOW {
+                albedo = [albedo[0] * p.tint[0], albedo[1] * p.tint[1], albedo[2] * p.tint[2]];
+            }
+            let col = if v.nm[3] == gpu::M_EMISSIVE {
+                albedo
+            } else {
+                let mut lit = bake(pos, n, albedo, &near);
+                if tower {
+                    // город подсвечен собственным заревом
+                    for k in 0..3 {
+                        lit[k] = lit[k].max(albedo[k] * 0.42);
+                    }
+                }
+                lit
+            };
+            out.v.push(gpu::Vtx { pos: [pos.x, pos.y, pos.z], nm: [n.x, n.y, n.z, gpu::M_EMISSIVE], col: [col[0], col[1], col[2], 0.0] });
+        }
+        out.i.extend(g.i.iter().map(|i| i + base));
+    }
+    cells
+}
+
+fn make_uniforms(view_proj: [f32; 16]) -> Uniforms {
+    Uniforms {
+        view_proj,
+        r0: [1.0, 0.0, 0.0, 0.0],
+        r1: [0.0, 1.0, 0.0, 0.0],
+        r2: [0.0, 0.0, 1.0, 0.0],
+        paint: [1.0, 1.0, 1.0, 0.0],
+        rim: [1.0, 1.0, 1.0, 0.0],
+        glow: [0.0; 4],
+        cam: [0.0; 4],
+        lamps: [[0.0; 4]; 6],
+    }
+}
+
+/// Записать преобразование `xf` (с масштабом по осям модели) в uniform.
+fn set_transform(u: &mut Uniforms, xf: &Xf, scale: V3) {
+    let o = xf.apply([0.0; 3]);
+    let x = (xf.apply([1.0, 0.0, 0.0]) - o) * scale.x;
+    let y = (xf.apply([0.0, 1.0, 0.0]) - o) * scale.y;
+    let z = (xf.apply([0.0, 0.0, 1.0]) - o) * scale.z;
+    u.r0 = [x.x, y.x, z.x, o.x];
+    u.r1 = [x.y, y.y, z.y, o.y];
+    u.r2 = [x.z, y.z, z.z, o.z];
 }
 
 /// Преобразование модели машины в мир: вращение колеса, крен, поворот, перенос.
@@ -160,38 +238,6 @@ impl Xf {
         let wx = x2 * self.cy + z * self.sy;
         let wz = -x2 * self.sy + z * self.cy;
         v3(self.pos.x + wx, self.pos.y + y2, self.pos.z + wz)
-    }
-
-    /// Только повороты (для нормалей).
-    fn rot(&self, n: [f32; 3]) -> V3 {
-        let y1 = n[1] * self.spin_c - n[2] * self.spin_s;
-        let z1 = n[1] * self.spin_s + n[2] * self.spin_c;
-        let x2 = n[0] * self.cr - y1 * self.sr;
-        let y2 = n[0] * self.sr + y1 * self.cr;
-        v3(x2 * self.cy + z1 * self.sy, y2, -x2 * self.sy + z1 * self.cy)
-    }
-}
-
-/// Рисует модель машины. Освещение считается для каждой вершины каждый кадр.
-/// `mirror` - отражение в мокром асфальте (перевёрнутая по y, тёмная модель).
-fn draw_model(chunks: &[Chunk], xf: &Xf, cam: V3, lamps: &[V3], detail: bool, mirror: bool) {
-    for ch in chunks.iter() {
-        let mut vertices: Vec<Vertex> = Vec::with_capacity(ch.verts.len());
-        for v in ch.verts.iter() {
-            let mut wp = xf.apply(v.p);
-            let mut wn = xf.rot(v.n);
-            let albedo = [v.c[0], v.c[1], v.c[2]];
-            let c: Rgb = if mirror {
-                wp.y = -wp.y;
-                wn.y = -wn.y;
-                let base = if v.m == Mat::Emissive { albedo } else { shade_cheap(wn, albedo) };
-                [base[0] * 0.5, base[1] * 0.5, base[2] * 0.5]
-            } else {
-                shade_car(wp, wn, albedo, v.m, cam, lamps, detail)
-            };
-            vertices.push(Vertex::new(-wp.x, wp.y, wp.z, 0.0, 0.0, Color::new(c[0], c[1], c[2], 1.0)));
-        }
-        draw_mesh(&Mesh { vertices, indices: ch.idx.clone(), texture: None });
     }
 }
 
@@ -336,15 +382,16 @@ pub struct Game {
     tracks: Vec<TrackSpec>,
     track: Track,
     loaded_track: usize,
-    world_plain: Vec<StaticMesh>,
-    world_city: Vec<StaticMesh>,
+    scenery: Vec<Scenery>,
+    scenery_lib: HashMap<String, Geo>,
+    renderer: Renderer,
     world_road: Vec<StaticMesh>,
     lamps: Vec<Lamp>,
-    window_tex: Texture2D,
     cars: Vec<Car>,
-    car_models: Vec<CarModel>,
+    car_gpu: Vec<CarGpu>,
+    traffic_gpu: Vec<CarGpu>,
+    wheel_gpu: Vec<Model>,
     traffic: Vec<Traffic>,
-    traffic_models: Vec<Vec<Chunk>>,
     particles: Vec<Particle>,
     state: State,
     cd: f32,
@@ -382,6 +429,11 @@ impl Game {
         let track = Track::new(&tracks[save.track]);
         let loaded_track = save.track;
         let view_kind = save.car;
+        let car_ids = ["focus", "cobalt", "gt3000", "evo9", "z350", "rx7", "supra", "r34"];
+        let car_gpu = car_ids.iter().enumerate().map(|(i, id)| load_car(id, &specs[i], i)).collect();
+        let traffic_gpu = ["sedan", "hatch", "van", "truck"].iter().enumerate().map(|(i, id)| load_car(id, &tspecs[i], i)).collect();
+        let wheels = gpu::load("wheels.nsm");
+        let wheel_gpu = (0..4).map(|i| Model::new(&wheels[&format!("wheel{i}")]).expect("пустое колесо")).collect();
         let mut g = Game {
             save,
             specs,
@@ -389,15 +441,16 @@ impl Game {
             tracks,
             track,
             loaded_track,
-            world_plain: Vec::new(),
-            world_city: Vec::new(),
+            scenery: Vec::new(),
+            scenery_lib: gpu::load("scenery.nsm"),
+            renderer: Renderer::new(),
             world_road: Vec::new(),
             lamps: Vec::new(),
-            window_tex: make_window_texture(),
             cars: Vec::new(),
-            car_models: Vec::new(),
+            car_gpu,
+            traffic_gpu,
+            wheel_gpu,
             traffic: Vec::new(),
-            traffic_models: Vec::new(),
             particles: Vec::new(),
             state: State::Garage,
             cd: 3.99,
@@ -444,10 +497,13 @@ impl Game {
     /// Мир текущей трассы: меши, трафик, мини-карта.
     fn build_scene(&mut self) {
         let w = build_world(&self.track);
-        self.world_road = make_static(&w.road, None);
-        self.world_plain = make_static(&w.plain, None);
-        self.world_city = make_static(&w.city, Some(&self.window_tex));
+        self.world_road = make_static(&w.road);
         self.lamps = w.lamps;
+        let lamp_pos: Vec<V3> = self.lamps.iter().map(|l| l.pos).collect();
+        let t0 = get_time();
+        self.scenery = build_scenery(&w.props, &self.scenery_lib, &lamp_pos);
+        let tris: usize = w.props.iter().filter_map(|p| self.scenery_lib.get(p.name)).map(|g| g.i.len() / 3).sum();
+        info!("окружение: {} объектов, {} треугольников, {:.2} c", w.props.len(), tris, get_time() - t0);
         let sky = self.track.spec.sky;
         self.sky = Color::new(sky[0], sky[1], sky[2], 1.0);
         self.race_laps = self.track.spec.laps;
@@ -467,7 +523,6 @@ impl Game {
 
         // трафик: четыре полосы, в каждой своя скорость
         self.traffic.clear();
-        self.traffic_models.clear();
         let mut rng = Rng::new(self.save.track as u64 * 13 + 5);
         let lanes = [-8.5f32, -3.0, 3.0, 8.5];
         let speeds = [17.0f32, 22.0, 18.0, 24.0];
@@ -481,16 +536,12 @@ impl Game {
                 let col = TRAFFIC_COLORS[rng.int(0, 8) as usize];
                 let (len, wid) = (self.tspecs[kind].l, self.tspecs[kind].w);
                 self.traffic.push(Traffic::new(&self.track, kind, col, len, wid, t0, lanes[ln], speeds[ln]));
-                let mut cb = ChunkBuilder::new();
-                cb.polys(&build_traffic(&self.tspecs[kind], kind, col));
-                self.traffic_models.push(cb.finish());
             }
         }
     }
 
     fn create_cars(&mut self) {
         self.cars.clear();
-        self.car_models.clear();
         let look = self.player_look();
         let vk = self.view_kind;
         self.cars.push(Car::new(&self.track, 3, "YOU", vk, look, true, 1.0, 0.0, 0.0));
@@ -526,10 +577,6 @@ impl Game {
         let tune = self.save.tune[vk];
         self.cars[0].apply_tune(tune);
         self.apply_track_to_cars();
-        for i in 0..self.cars.len() {
-            let m = build_car_model(&self.specs[self.cars[i].kind], &self.cars[i].look);
-            self.car_models.push(m);
-        }
     }
 
     fn apply_track_to_cars(&mut self) {
@@ -828,43 +875,97 @@ impl Game {
         v.into_iter().map(|x| x.1).collect()
     }
 
-    fn draw_car_parts(&self, i: usize, cam: V3, lamps: &[V3], detail: bool, mirror: bool) {
+    fn view_proj(&self) -> [f32; 16] {
+        let camera = Camera3D {
+            position: mqv(self.cam_pos),
+            target: mqv(self.cam_target),
+            up: vec3(0.0, 1.0, 0.0),
+            fovy: self.cam_fov.to_radians(),
+            ..Default::default()
+        };
+        camera.matrix().to_cols_array()
+    }
+
+    fn car_pose(&self, i: usize) -> Pose {
         let c = &self.cars[i];
-        let m = &self.car_models[i];
-        let xf = Xf::new(c.pos, c.heading, c.roll, 0.0, V3::default());
-        draw_model(&m.body, &xf, cam, lamps, detail, mirror);
-        for p in m.wheels.iter() {
-            let xw = Xf::new(c.pos, c.heading, c.roll, c.wheel_spin, *p);
-            if p.x < 0.0 {
-                draw_model(&m.wheel_l, &xw, cam, lamps, detail, mirror);
-            } else {
-                draw_model(&m.wheel_r, &xw, cam, lamps, detail, mirror);
+        Pose {
+            pos: c.pos,
+            heading: c.heading,
+            roll: c.roll,
+            spin: c.wheel_spin,
+            body: c.look.body,
+            rim: c.look.rim,
+            glow: c.look.glow,
+            spoiler: c.look.spoiler,
+            wheel: (c.look.rimstyle as usize).min(2),
+        }
+    }
+
+    fn traffic_pose(&self, i: usize) -> Pose {
+        let t = &self.traffic[i];
+        let truck = t.kind == 3;
+        Pose {
+            pos: t.pos,
+            heading: t.heading + t.kick * 3.0,
+            roll: 0.0,
+            spin: 0.0,
+            body: t.col,
+            rim: if truck { [0.6, 0.61, 0.63] } else { [0.72, 0.73, 0.75] },
+            glow: None,
+            spoiler: 0,
+            wheel: if truck { 3 } else { 1 },
+        }
+    }
+
+    /// Машина с колёсами. `mirror` - отражение в мокром асфальте.
+    fn draw_vehicle(&self, m: &CarGpu, p: &Pose, lamps: &[V3], detail: bool, mirror: bool) {
+        let mut u = make_uniforms(self.view_proj());
+        u.paint = [p.body[0], p.body[1], p.body[2], if mirror { 1.0 } else { 0.0 }];
+        u.rim = [p.rim[0], p.rim[1], p.rim[2], lamps.len().min(6) as f32];
+        let g = p.glow.unwrap_or_default();
+        u.glow = [g[0], g[1], g[2], if detail { 1.0 } else { 0.0 }];
+        u.cam = [self.cam_pos.x, self.cam_pos.y, self.cam_pos.z, 0.0];
+        for (slot, l) in u.lamps.iter_mut().zip(lamps.iter()) {
+            *slot = [l.x, l.y, l.z, 0.0];
+        }
+        let one = v3(1.0, 1.0, 1.0);
+        set_transform(&mut u, &Xf::new(p.pos, p.heading, p.roll, 0.0, V3::default()), one);
+        self.renderer.draw(if mirror || !detail { &m.lod } else { &m.body }, &u);
+        if p.spoiler > 0 {
+            if let Some(sp) = &m.spoiler[(p.spoiler as usize - 1).min(1)] {
+                self.renderer.draw(sp, &u);
             }
+        }
+        if let (Some(_), Some(glow)) = (p.glow, &m.glow) {
+            self.renderer.draw(glow, &u);
+        }
+        for w in m.wheels.iter() {
+            let side = if w.x < 0.0 { -1.0 } else { 1.0 };
+            set_transform(&mut u, &Xf::new(p.pos, p.heading, p.roll, p.spin, *w), v3(side, m.r, m.r));
+            self.renderer.draw(&self.wheel_gpu[p.wheel], &u);
         }
     }
 
     fn draw_scene(&self) {
         let cp = self.cam_pos;
         let garage = self.state == State::Garage;
+        let cars = if garage { 1 } else { self.cars.len() };
 
         // 1. отражения машин: рисуются под дорогой, сверху ляжет полупрозрачный асфальт
-        for i in 0..self.cars.len() {
-            if garage && i > 0 {
-                continue;
-            }
-            if (self.cars[i].pos - cp).len() < 130.0 {
-                self.draw_car_parts(i, cp, &[], false, true);
+        self.renderer.begin();
+        for i in 0..cars {
+            if (self.cars[i].pos - cp).len() < 90.0 {
+                self.draw_vehicle(&self.car_gpu[self.cars[i].kind], &self.car_pose(i), &[], false, true);
             }
         }
         if !garage {
             for (i, tc) in self.traffic.iter().enumerate() {
-                if (tc.pos - cp).len() > 110.0 {
-                    continue;
+                if (tc.pos - cp).len() < 70.0 {
+                    self.draw_vehicle(&self.traffic_gpu[tc.kind], &self.traffic_pose(i), &[], false, true);
                 }
-                let xf = Xf::new(tc.pos, tc.heading + tc.kick * 3.0, 0.0, 0.0, V3::default());
-                draw_model(&self.traffic_models[i], &xf, cp, &[], false, true);
             }
         }
+        self.renderer.end();
 
         // 2. мокрый асфальт (чуть прозрачный)
         for sm in self.world_road.iter() {
@@ -873,39 +974,36 @@ impl Game {
             }
         }
 
-        // 3. остальной мир
-        for sm in self.world_plain.iter() {
-            if (sm.center - cp).len() - sm.radius < 1800.0 {
-                draw_mesh(&sm.mesh);
+        // 3. объекты из Blender и машины
+        self.renderer.begin();
+        let fwd = (self.cam_target - cp).norm();
+        let u = make_uniforms(self.view_proj());
+        for sc in self.scenery.iter() {
+            let d = sc.model.center - cp;
+            if d.len() - sc.model.radius < sc.range && d.dot(fwd) > -sc.model.radius {
+                let model = match &sc.far {
+                    Some(far) if d.len() - sc.model.radius > 160.0 => far,
+                    _ => &sc.model,
+                };
+                self.renderer.draw(model, &u);
             }
         }
-        for sm in self.world_city.iter() {
-            if (sm.center - cp).len() - sm.radius < 1000.0 {
-                draw_mesh(&sm.mesh);
-            }
-        }
-
-        // 4. машины с динамическим освещением
         if !garage {
             for (i, tc) in self.traffic.iter().enumerate() {
                 let dist = (tc.pos - cp).len();
-                if dist > 600.0 {
-                    continue;
+                if dist < 350.0 && (dist < 15.0 || (tc.pos - cp).dot(fwd) > 0.0) {
+                    let near = self.near_lamps(tc.pos);
+                    self.draw_vehicle(&self.traffic_gpu[tc.kind], &self.traffic_pose(i), &near, dist < 45.0, false);
                 }
-                let near = self.near_lamps(tc.pos);
-                let xf = Xf::new(tc.pos, tc.heading + tc.kick * 3.0, 0.0, 0.0, V3::default());
-                draw_model(&self.traffic_models[i], &xf, cp, &near, dist < 45.0, false);
             }
         }
-        for i in 0..self.cars.len() {
-            if garage && i > 0 {
-                continue;
-            }
+        for i in 0..cars {
             let near = self.near_lamps(self.cars[i].pos);
-            self.draw_car_parts(i, cp, &near, true, false);
+            self.draw_vehicle(&self.car_gpu[self.cars[i].kind], &self.car_pose(i), &near, true, false);
         }
+        self.renderer.end();
 
-        // 5. полупрозрачные эффекты
+        // 4. полупрозрачные эффекты
         self.draw_effects();
     }
 
@@ -1149,7 +1247,6 @@ impl Game {
         self.cars[0].look = look;
         let tune = self.save.tune[vk];
         self.cars[0].apply_tune(tune);
-        self.car_models[0] = build_car_model(&self.specs[vk], &look);
     }
 
     fn cycle_car(&mut self, d: i32) {

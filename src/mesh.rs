@@ -2,22 +2,17 @@
 //!
 //! У macroquad ограничен размер одного draw-call, поэтому геометрия режется на
 //! небольшие куски: не больше MAX_VERTS вершин и MAX_IDX индексов.
-use crate::carmodels::Poly;
-use crate::light::Mat;
 use crate::math::*;
 
 pub const MAX_VERTS: usize = 8000;
 pub const MAX_IDX: usize = 4500;
 
-/// Вершина. Для мира `c` - уже запечённый цвет; для машин `c` - альбедо, а `n` и `m`
-/// нужны для динамического освещения каждый кадр.
+/// Вершина дороги и разметки: `c` - уже запечённый цвет.
 #[derive(Clone)]
 pub struct Vert {
     pub p: [f32; 3],
     pub uv: [f32; 2],
     pub c: [f32; 4],
-    pub n: [f32; 3],
-    pub m: Mat,
 }
 
 #[derive(Clone)]
@@ -76,24 +71,6 @@ impl ChunkBuilder {
             self.i.push(base);
             self.i.push(base + k as u16);
             self.i.push(base + k as u16 + 1);
-        }
-    }
-
-    /// Полигоны моделей машин: цвет = альбедо, нормали и материал сохраняются.
-    pub fn polys(&mut self, polys: &[Poly]) {
-        for p in polys.iter() {
-            let verts: Vec<Vert> = p
-                .v
-                .iter()
-                .map(|x| Vert {
-                    p: [x.p.x, x.p.y, x.p.z],
-                    uv: [0.0, 0.0],
-                    c: [x.c[0], x.c[1], x.c[2], 1.0],
-                    n: [x.n.x, x.n.y, x.n.z],
-                    m: x.m,
-                })
-                .collect();
-            self.push(&verts);
         }
     }
 

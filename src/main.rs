@@ -10,7 +10,10 @@ macro_rules! rgb {
 
 mod car;
 mod carmodels;
+#[cfg(test)]
+mod export;
 mod game;
+mod gpu;
 mod light;
 mod math;
 mod mesh;
