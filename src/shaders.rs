@@ -13,7 +13,9 @@ attribute vec4 col;   // цвет (0..255, половинный масштаб) 
 attribute vec4 lit;   // запечённая освещённость от фонарей, у машин - UV (2 x u16)
 attribute vec4 ldir;  // направление на главный фонарь
 uniform mat4 view_proj;
-uniform vec4 r0, r1, r2, paint, rim, glow;
+uniform vec4 r0, r1, r2, paint, rim, glow, cam;
+uniform mat4 light_vp;
+varying vec4 tg;
 varying vec3 wp;
 varying vec3 wn;
 varying vec3 lp;
@@ -30,7 +32,12 @@ void main() {
     // учитываем неравномерный масштаб (колёса): нормаль делим на квадрат масштаба
     vec3 nl = local / (r0.xyz * r0.xyz + r1.xyz * r1.xyz + r2.xyz * r2.xyz);
     vec3 n = vec3(dot(r0.xyz, nl), dot(r1.xyz, nl), dot(r2.xyz, nl));
-    if (paint.w > 0.5) { w.y = -w.y; n.y = -n.y; }
+    // касательная к развёртке (только у машин: у статичного мира в ldir направление света)
+    vec3 tl = (ldir.xyz - 128.0) / 127.0;
+    vec3 tw = vec3(dot(r0.xyz, tl), dot(r1.xyz, tl), dot(r2.xyz, tl));
+    float hand = ldir.w > 200.0 ? 1.0 : (ldir.w < 50.0 ? -1.0 : 0.0);
+    if (paint.w > 0.5) { w.y = -w.y; n.y = -n.y; tw.y = -tw.y; hand = -hand; }
+    tg = vec4(tw, cam.w > 0.5 ? 0.0 : hand);
     int t = int(col.a + 0.5);
     vec3 c = col.rgb / 127.5;
     albedo = c;
@@ -47,12 +54,29 @@ void main() {
 }
 "#;
 
+/// Проход теней: глубина, упакованная в RGB; вырезы текстур прозрачны.
+pub const DEPTH_FRAGMENT: &str = r#"#version 100
+precision highp float;
+uniform sampler2D tex;
+varying vec2 uv;
+void main() {
+    if (texture2D(tex, uv).a < 0.25) discard;
+    vec3 c = fract(gl_FragCoord.z * vec3(1.0, 255.0, 65025.0));
+    c -= c.yzz * vec3(1.0 / 255.0, 1.0 / 255.0, 0.0);
+    gl_FragColor = vec4(c, 1.0);
+}
+"#;
+
 /// `LAMP_R` подставляется из `light.rs`.
 pub const FRAGMENT: &str = r#"#version 100
 precision highp float;
 uniform vec4 paint, rim, glow, cam;
 uniform vec4 lamps[6];
 uniform sampler2D tex;
+uniform sampler2D ntex;
+uniform sampler2D smap;
+uniform mat4 light_vp;
+varying vec4 tg;
 varying vec2 uv;
 varying vec3 wp;
 varying vec3 wn;
@@ -68,6 +92,7 @@ const vec3 SKY = vec3(0.050, 0.070, 0.150);
 const vec3 GROUND = vec3(0.030, 0.022, 0.022);
 const vec3 LAMP = vec3(1.0, 0.62, 0.30);
 const float PI = 3.14159265;
+const vec3 SUN = vec3(-0.341, 0.802, -0.491);
 
 float hash(vec3 p) {
     p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3));
@@ -129,6 +154,45 @@ vec3 envBrdf(vec3 f0, float rough, float nv) {
     return f0 * ab.x + ab.y;
 }
 
+float depthAt(vec2 p) {
+    return dot(texture2D(smap, p).rgb, vec3(1.0, 1.0 / 255.0, 1.0 / 65025.0));
+}
+
+// мягкие тени (PCSS): чем дальше предмет от поверхности, тем шире полутень
+float shadow(vec3 n) {
+    // к скользящему свету - больший отступ, иначе поверхность затеняет сама себя
+    float graze = 1.0 - clamp(dot(n, SUN), 0.0, 1.0);
+    vec3 p = wp + n * (0.05 + 0.14 * graze);
+    vec3 s = (light_vp * vec4(-p.x, p.y, p.z, 1.0)).xyz * 0.5 + 0.5;
+    vec2 edge = min(s.xy, 1.0 - s.xy);
+    float inside = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+    if (inside <= 0.0 || s.z >= 1.0) return 1.0;
+    float texel = 1.0 / 2048.0;
+    float turn = hash(vec3(gl_FragCoord.xy, 1.0)) * 6.2832;
+    float z = s.z - 0.0008 - 0.0016 * graze;
+    float sum = 0.0, count = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float a = float(i) * 2.39996 + turn;
+        float d = depthAt(s.xy + vec2(cos(a), sin(a)) * sqrt((float(i) + 0.5) / 8.0) * texel * 18.0);
+        if (d < z) { sum += d; count += 1.0; }
+    }
+    if (count < 0.5) return 1.0;
+    // расстояние до заслоняющего предмета в метрах (глубина 0..1 = 240 м)
+    float gap = (z - sum / count) * 240.0;
+    float radius = clamp(2.0 + gap * 2.6, 2.0, 22.0) * texel;
+    // чем шире выборка, тем больший запас нужен, чтобы кривая поверхность не затеняла себя
+    float slack = 0.0008 + 0.0016 * graze + radius * 68.0 * 0.9 / 240.0;
+    float lit = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float a = float(i) * 2.39996 + turn;
+        lit += step(s.z - slack, depthAt(s.xy + vec2(cos(a), sin(a)) * sqrt((float(i) + 0.5) / 16.0) * radius));
+    }
+    // бока, повёрнутые от источника или почти вдоль луча, не затеняются картой:
+    // иначе граница самозатенения идёт "пилой" по рёбрам треугольников
+    float facing = smoothstep(0.12, 0.55, dot(n, SUN));
+    return mix(1.0, lit / 16.0, inside * facing);
+}
+
 vec3 aces(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
@@ -149,6 +213,14 @@ void main() {
     vec3 n = normalize(wn);
     vec3 v = normalize(cam.xyz - wp);
     if (dot(n, v) < -0.25) n = -n;
+    float sh = mirror > 0.5 ? 1.0 : shadow(n);
+    // карта нормалей
+    if (abs(tg.w) > 0.5) {
+        vec3 t = normalize(tg.xyz - n * dot(n, tg.xyz));
+        vec3 b = cross(n, t) * sign(tg.w);
+        vec3 k = texture2D(ntex, uv).xyz * 2.0 - 1.0;
+        n = normalize(t * k.x + b * k.y + n * max(k.z, 0.1));
+    }
     float dist = length(cam.xyz - wp);
     vec3 base = pow(color, vec3(2.2));
 
@@ -194,14 +266,15 @@ void main() {
     float nv = max(dot(n, v), 0.001);
     vec3 hemi = mix(GROUND, SKY, n.y * 0.5 + 0.5);
 
-    vec3 c = diff * hemi * 2.0 + brdf(n, v, MOON_DIR, diff, f0, rough) * MOON * 2.0;
+    vec3 c = diff * hemi * 2.0 * mix(0.7, 1.0, sh) + brdf(n, v, MOON_DIR, diff, f0, rough) * MOON * 2.0 * sh;
     vec3 sharp = vec3(0.0); // блики лака
     if (cam.w > 0.5) {
         // статичный мир и дорога: освещённость запечена, блик - по главному направлению
-        c += diff * baked;
+        float lamp_sh = mix(0.38, 1.0, sh);
+        c += diff * baked * lamp_sh;
         if (dot(bdir, bdir) > 0.25) {
             vec3 l = normalize(bdir);
-            c += brdf(n, v, l, vec3(0.0), f0, max(rough, 0.12)) * baked * 1.2;
+            c += brdf(n, v, l, vec3(0.0), f0, max(rough, 0.12)) * baked * 1.2 * lamp_sh;
         }
     } else {
         int count = int(rim.w + 0.5);
@@ -212,7 +285,7 @@ void main() {
             if (far >= LAMP_R) continue;
             vec3 l = d / far;
             float a = 1.0 - far / LAMP_R;
-            vec3 radiance = LAMP * a * a * 3.2;
+            vec3 radiance = LAMP * a * a * 3.2 * mix(0.55, 1.0, sh);
             // "обёрнутый" свет, чтобы не было совсем чёрных граней
             float w = dot(n, l) * 0.5 + 0.5;
             c += diff * radiance * w * w * 0.35 + brdf(n, v, l, diff, f0, rough) * radiance;

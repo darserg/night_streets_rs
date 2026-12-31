@@ -3,8 +3,8 @@
     python tools/blender/import_models.py <папка с .glb> [id ...]
 
 Папка - распакованный архив с моделями (подпапки не важны).
-Группы в .nsm: body, lod, sp1, sp2, glow, wheel0..N. Префикс "u:" - вершины
-по 24 байта (с UV). Размеры, колёса и фары пишутся в src/cardata.rs.
+Группы в .nsm: body, lod, sp1, sp2, glow, wheel0..N. Префикс "t:" - вершины
+по 28 байт (с UV и касательной). Нормали - в `assets/<id>_n.png`. Размеры, колёса и фары пишутся в src/cardata.rs.
 """
 import glob
 import json
@@ -79,6 +79,7 @@ WHEEL_KINDS = ("rim", "tire", "disc")
 ATLAS = 2048
 
 VTX = np.dtype([("p", "<f4", 3), ("n", "i1", 3), ("m", "u1"), ("c", "u1", 3), ("t", "u1"), ("uv", "<u2", 2)])
+VTXT = np.dtype(VTX.descr + [("tg", "u1", 4)])
 
 
 def srgb(c):
@@ -89,12 +90,12 @@ def srgb(c):
 
 
 def base_of(mat):
-    """(картинка или None, цвет sRGB, есть ли вырез по альфе)"""
+    """(картинка или None, цвет sRGB, есть ли вырез по альфе, карта нормалей или None)"""
     if not mat or not mat.node_tree:
-        return None, (0.6, 0.6, 0.6), False
+        return None, (0.6, 0.6, 0.6), False, None
     b = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
     if not b:
-        return None, (0.6, 0.6, 0.6), False
+        return None, (0.6, 0.6, 0.6), False, None
     sock = b.inputs["Base Color"]
 
     def up(s):
@@ -109,7 +110,9 @@ def base_of(mat):
         return None
 
     img = up(sock) if sock.is_linked else None
-    return img, srgb(list(sock.default_value)[:3]), b.inputs["Alpha"].is_linked
+    ns = b.inputs["Normal"]
+    normal = up(ns) if ns.is_linked else None
+    return img, srgb(list(sock.default_value)[:3]), b.inputs["Alpha"].is_linked, normal
 
 
 def read_scene(cid):
@@ -149,7 +152,7 @@ def read_scene(cid):
             mname = mat.name if mat else "-"
             key = f"{mname}|{ob.name}"
             kind = next((v for pat, v in rules if re.search(pat, key)), None)
-            img, col, cut = base_of(mat)
+            img, col, cut, normal = base_of(mat)
             cut = cut and cid != "truck"  # у грузовика альфа шин - не вырез
             if kind is None:
                 kind = "tex" if img else ("chrome" if sum(col) > 1.6 else "plastic")
@@ -157,7 +160,7 @@ def read_scene(cid):
                 continue
             sk = (mname, kind)
             if sk not in slots:
-                slots[sk] = dict(kind=kind, img=img, col=col, cut=cut, name=mname)
+                slots[sk] = dict(kind=kind, normal=normal, img=img, col=col, cut=cut, name=mname)
             parts.append((pos[sel], nor[sel], uv[sel], sk, ob.name))
         ev.to_mesh_clear()
     return slots, parts
@@ -206,7 +209,7 @@ def paint_mask(rgb, mode):
 
 def build_tiles(cid, slots, parts):
     """Выбрать для каждого слота участок текстуры и переписать uv треугольников."""
-    tiles = {"white": dict(w=8, h=8, data=None)}
+    tiles = {"white": dict(w=8, h=8, data=None, normal=None, span=(1, 1))}
     out = []
     for pos, nor, uv, sk, obname in parts:
         s = slots[sk]
@@ -222,7 +225,14 @@ def build_tiles(cid, slots, parts):
             if kind == "paint":
                 c, tint = (1.0, 1.0, 1.0), BODY
             color[:] = c
-            out.append((pos, nor, uv, "white", color, tint, sk, obname))
+            key, uv2 = "white", uv
+            ni = s["normal"]
+            base = np.floor(uv.min(1, keepdims=True) + 1e-3)
+            if ni is not None and kind != "glass" and ((uv - base).max((1, 2)) > 1.02).mean() < 0.03:
+                key, uv2 = f"n:{ni.name}", np.clip(uv - base, 0, 1)
+                size = max(8, min(ni.size[0], 512))
+                tiles.setdefault(key, dict(w=size, h=size, data=None, normal=ni, span=(1, 1)))
+            out.append((pos, nor, uv2, key, color, tint, sk, obname))
             continue
         if kind == "paint" and cid not in ("van", "evo5", "hatch", "r34", "rx7", "cobalt"):
             color[:] = 1.0
@@ -246,12 +256,12 @@ def build_tiles(cid, slots, parts):
         mode = None
         if kind == "paint":
             mode = "dominant" if cid == "r34" else "bright"
-        key = f"{img.name}|{int(off[0])},{int(off[1])},{int(span[0])},{int(span[1])}|{mode}|{s['cut']}"
+        key = f"{img.name}|{int(off[0])},{int(off[1])},{int(span[0])},{int(span[1])}|{mode}|{s['cut']}|{s['normal'].name if s['normal'] else ''}"
         if key not in tiles:
             big = 1024 if kind == "paint" or cid in ("evo5", "hatch", "van") else 512
             w = min(int(img.size[0] * span[0]), big)
             h = min(int(img.size[1] * span[1]), big)
-            tiles[key] = dict(w=max(w, 8), h=max(h, 8), img=img, span=(int(span[0]), int(span[1])), mode=mode, cut=s["cut"], data=True)
+            tiles[key] = dict(w=max(w, 8), h=max(h, 8), img=img, span=(int(span[0]), int(span[1])), mode=mode, cut=s["cut"], data=True, normal=s["normal"])
         out.append((pos, nor, uv2, key, color, tint, sk, obname))
     return tiles, out
 
@@ -277,6 +287,38 @@ def pack(tiles):
         scale *= 0.85
 
 
+def bake_normals(tiles, rects, path):
+    """Атлас нормалей с той же раскладкой, в половину разрешения."""
+    size = ATLAS // 2
+    atlas = np.zeros((size, size, 4), np.float32)
+    atlas[...] = (0.5, 0.5, 1.0, 1.0)
+    for k, (x, y, w, h) in rects.items():
+        t = tiles[k]
+        if t["normal"] is None:
+            continue
+        x0, y0, x1, y1 = (x - 4) // 2, (y - 4) // 2, (x + w + 4) // 2, (y + h + 4) // 2
+        sx, sy = t["span"]
+        one = resize(pixels(t["normal"]), max(1, w // 2 // sx), max(1, h // 2 // sy))
+        tile = resize(np.tile(one, (sy, sx, 1)), w // 2, h // 2).copy()
+        tile[..., 3] = 1
+        left, top = x // 2 - x0, y // 2 - y0
+        pad = ((top, y1 - y0 - top - h // 2), (left, x1 - x0 - left - w // 2), (0, 0))
+        atlas[y0:y1, x0:x1] = np.pad(tile, pad, mode="edge")
+    save_png(atlas, path)
+
+
+def save_png(atlas, path):
+    n = atlas.shape[0]
+    img = bpy.data.images.new("atlas", n, n, alpha=True)
+    img.alpha_mode = "CHANNEL_PACKED"
+    # Blender пишет нижнюю строку последней, а в GL нужна v = 0 в первой строке PNG
+    img.pixels.foreach_set(np.ascontiguousarray(atlas[::-1]).ravel())
+    img.filepath_raw = path
+    img.file_format = "PNG"
+    img.save()
+    bpy.data.images.remove(img)
+
+
 def bake_atlas(tiles, rects, path):
     atlas = np.zeros((ATLAS, ATLAS, 4), np.float32)
     atlas[..., 3] = 1
@@ -294,13 +336,7 @@ def bake_atlas(tiles, rects, path):
                 a = np.where(paint_mask(tile[..., :3], t["mode"]) & (a > 0), 128 / 255, a)
             tile[..., 3] = a
         atlas[y - pad : y + h + pad, x - pad : x + w + pad] = np.pad(tile, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
-    img = bpy.data.images.new("atlas", ATLAS, ATLAS, alpha=True)
-    img.alpha_mode = "CHANNEL_PACKED"
-    # Blender пишет нижнюю строку последней, а в GL нужна v = 0 в первой строке PNG
-    img.pixels.foreach_set(atlas[::-1].ravel())
-    img.filepath_raw = path
-    img.file_format = "PNG"
-    img.save()
+    save_png(atlas, path)
 
 
 # -------------------------------- геометрия ---------------------------------
@@ -324,8 +360,8 @@ def make_verts(pos, nor, uv, color, mat, tint):
 def index(soup):
     if not len(soup):
         return soup, np.zeros(0, np.uint32)
-    verts, idx = np.unique(soup.view(f"V{VTX.itemsize}"), return_inverse=True)
-    return verts.view(VTX), idx.astype("<u4").ravel()
+    verts, idx = np.unique(soup.view(f"V{soup.dtype.itemsize}"), return_inverse=True)
+    return verts.view(soup.dtype), idx.astype("<u4").ravel()
 
 
 def decimate(soup, target):
@@ -499,11 +535,52 @@ def extras(pos, L, half_w, white):
 # ---------------------------------- сборка ----------------------------------
 
 
+def tangents(v):
+    """Касательные для карт нормалей: (N, 4) u8 - направление роста u и знак бинормали."""
+    n = len(v) // 3
+    p = v["p"].reshape(n, 3, 3).astype(np.float64)
+    uv = v["uv"].reshape(n, 3, 2) / 65535.0
+    e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    d1, d2 = uv[:, 1] - uv[:, 0], uv[:, 2] - uv[:, 0]
+    det = d1[:, 0] * d2[:, 1] - d2[:, 0] * d1[:, 1]
+    ok = np.abs(det) > 1e-12
+    r = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)[:, None]
+    t = (e1 * d2[:, 1:] - e2 * d1[:, 1:]) * r
+    b = (e2 * d1[:, :1] - e1 * d2[:, :1]) * r
+    t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-12)
+    b /= np.maximum(np.linalg.norm(b, axis=1, keepdims=True), 1e-12)
+    # усредняем по общим вершинам с одинаковой стороной развёртки
+    sign = np.where(det < 0, -1.0, 1.0)
+    key = np.zeros(n * 3, [("p", "<f4", 3), ("n", "i1", 3), ("uv", "<u2", 2), ("s", "i1")])
+    key["p"], key["n"], key["uv"] = v["p"], v["n"], v["uv"]
+    nor = v["n"] / 127.0
+    face_t, face_b = np.repeat(t, 3, axis=0), np.repeat(b, 3, axis=0)
+    hand = np.where((np.cross(nor, face_t) * face_b).sum(1) < 0, -1, 1)
+    key["s"] = hand
+    _, inv = np.unique(key.view(f"V{key.dtype.itemsize}"), return_inverse=True)
+    inv = inv.ravel()
+    acc = np.zeros((inv.max() + 1, 3))
+    np.add.at(acc, inv, face_t)
+    tv = acc[inv]
+    tv -= nor * (tv * nor).sum(1, keepdims=True)
+    length = np.linalg.norm(tv, axis=1, keepdims=True)
+    good = (length[:, 0] > 1e-6) & np.repeat(ok, 3)
+    tv /= np.maximum(length, 1e-12)
+    out = np.full((n * 3, 4), 128, np.uint8)
+    out[good, :3] = np.clip(np.round(tv[good] * 127 + 128), 0, 255)
+    out[good, 3] = np.where(hand[good] > 0, 255, 0)
+    return out
+
+
 def write_nsm(path, groups):
     out = [struct.pack("<I", len(groups))]
     for name, soup in groups.items():
-        v, i = index(soup)
-        b = ("u:" + name).encode()
+        full = np.zeros(len(soup), VTXT)
+        for field in VTX.names:
+            full[field] = soup[field]
+        full["tg"] = tangents(soup)
+        v, i = index(full)
+        b = ("t:" + name).encode()
         out += [struct.pack("<I", len(b)), b, struct.pack("<II", len(v), len(i)), v.tobytes(), i.tobytes()]
     with open(path, "wb") as f:
         f.write(zlib.compress(b"".join(out), 9))
@@ -527,6 +604,7 @@ def convert(cid, src):
     tiles, parts = build_tiles(cid, slots, parts)
     rects = pack(tiles)
     bake_atlas(tiles, rects, os.path.join(ROOT, "assets", cid + ".png"))
+    bake_normals(tiles, rects, os.path.join(ROOT, "assets", cid + "_n.png"))
     white = ((rects["white"][0] + 4) / ATLAS, (rects["white"][1] + 4) / ATLAS)
 
     pos = np.concatenate([p[0] for p in parts])

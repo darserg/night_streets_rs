@@ -16,6 +16,7 @@ mod gpu;
 mod light;
 mod math;
 mod mesh;
+mod post;
 mod save;
 mod shaders;
 mod track;

@@ -8,6 +8,7 @@ use crate::gpu::{self, Geo, Model, Renderer, Uniforms};
 use macroquad::camera::Camera;
 use std::collections::HashMap;
 use crate::light::*;
+use crate::post::Post;
 use crate::math::*;
 use crate::mesh::Chunk;
 use crate::save::Save;
@@ -37,6 +38,11 @@ enum State {
 }
 
 /// Меши одной модели машины (общие для всех машин этого типа).
+/// У текстуры сцены глубина 16 бит, поэтому ближняя плоскость отодвинута:
+/// иначе слои моделей "пробивают" друг друга.
+const Z_NEAR: f32 = 1.0;
+const Z_FAR: f32 = 5000.0;
+
 struct CarGpu {
     body: Model,
     lod: Model,
@@ -89,7 +95,7 @@ fn fmt_time(t: f32) -> String {
 fn load_car(id: &str) -> CarGpu {
     let data = cardata::get(id);
     let groups = gpu::load(&format!("{id}.nsm"));
-    let tex = gpu::load_texture(&format!("{id}.png"));
+    let tex = (gpu::load_texture(&format!("{id}.png")), gpu::load_texture(&format!("{id}_n.png")));
     let model = |n: &str| {
         let mut m = groups.get(n).and_then(Model::new)?;
         m.tex = Some(tex);
@@ -206,6 +212,7 @@ fn make_uniforms(view_proj: [f32; 16]) -> Uniforms {
         glow: [0.0; 4],
         cam: [0.0; 4],
         lamps: [[0.0; 4]; 6],
+        light_vp: [0.0; 16],
     }
 }
 
@@ -307,7 +314,8 @@ fn draw_shadow(pos: V3, heading: f32, l: f32, w: f32) {
         xf.apply([hw, 0.03, hl]),
         xf.apply([-hw, 0.03, hl]),
     ];
-    let c = [0.0f32, 0.0, 0.0, 0.55];
+    // только контактное затенение: сама тень теперь из карты теней
+    let c = [0.0f32, 0.0, 0.0, 0.28];
     draw_alpha(&pts, &[c, c, c, c]);
 }
 
@@ -398,6 +406,7 @@ pub struct Game {
     scenery: Vec<Scenery>,
     scenery_lib: HashMap<String, Geo>,
     renderer: Renderer,
+    post: Post,
     world_road: Vec<Model>,
     lamps: Vec<Lamp>,
     cars: Vec<Car>,
@@ -456,6 +465,7 @@ impl Game {
             scenery: Vec::new(),
             scenery_lib: gpu::load("scenery.nsm"),
             renderer: Renderer::new(),
+            post: Post::new(),
             world_road: Vec::new(),
             lamps: Vec::new(),
             cars: Vec::new(),
@@ -856,16 +866,22 @@ impl Game {
     // ----------------------------- отрисовка -----------------------------
 
     pub fn draw(&mut self) {
-        clear_background(self.sky);
+        self.post.resize();
+        self.draw_shadows();
         set_camera(&Camera3D {
             position: mqv(self.cam_pos),
             target: mqv(self.cam_target),
             up: vec3(0.0, 1.0, 0.0),
             fovy: self.cam_fov.to_radians(),
+            z_near: Z_NEAR,
+            z_far: Z_FAR,
+            render_target: Some(self.post.scene().clone()),
             ..Default::default()
         });
+        clear_background(self.sky);
         self.draw_scene();
         set_default_camera();
+        self.post.present();
         if self.state == State::Garage {
             self.draw_garage();
         } else {
@@ -893,6 +909,8 @@ impl Game {
             target: mqv(self.cam_target),
             up: vec3(0.0, 1.0, 0.0),
             fovy: self.cam_fov.to_radians(),
+            z_near: Z_NEAR,
+            z_far: Z_FAR,
             ..Default::default()
         };
         camera.matrix().to_cols_array()
@@ -931,7 +949,11 @@ impl Game {
 
     /// Машина с колёсами. `mirror` - отражение в мокром асфальте.
     fn draw_vehicle(&self, m: &CarGpu, p: &Pose, lamps: &[V3], detail: bool, mirror: bool) {
-        let mut u = make_uniforms(self.view_proj());
+        self.draw_vehicle_with(self.view_proj(), m, p, lamps, detail, mirror);
+    }
+
+    fn draw_vehicle_with(&self, view_proj: [f32; 16], m: &CarGpu, p: &Pose, lamps: &[V3], detail: bool, mirror: bool) {
+        let mut u = make_uniforms(view_proj);
         u.paint = [p.body[0], p.body[1], p.body[2], if mirror { 1.0 } else { 0.0 }];
         u.rim = [p.rim[0], p.rim[1], p.rim[2], lamps.len().min(6) as f32];
         let g = p.glow.unwrap_or_default();
@@ -964,13 +986,46 @@ impl Game {
         }
     }
 
+    /// Карта теней: машины и ближние объекты вокруг точки перед камерой.
+    fn draw_shadows(&self) {
+        let cp = self.cam_pos;
+        let garage = self.state == State::Garage;
+        let mut fwd = self.cam_target - cp;
+        fwd.y = 0.0;
+        let c = cp + fwd.norm() * if garage { 6.0 } else { 22.0 };
+        let focus = v3(c.x, 0.0, c.z);
+        self.renderer.begin_shadow(focus);
+        let mut u = make_uniforms(self.renderer.light_vp());
+        u.cam = [cp.x, cp.y, cp.z, 1.0];
+        for sc in self.scenery.iter() {
+            let d = sc.model.center - focus;
+            if (d.x * d.x + d.z * d.z).sqrt() - sc.model.radius < 40.0 {
+                self.renderer.draw(sc.far.as_ref().unwrap_or(&sc.model), &u);
+            }
+        }
+        let light = self.renderer.light_vp();
+        for i in 0..if garage { 1 } else { self.cars.len() } {
+            if (self.cars[i].pos - focus).len() < 45.0 {
+                self.draw_vehicle_with(light, &self.car_gpu[self.cars[i].kind], &self.car_pose(i), &[], true, false);
+            }
+        }
+        if !garage {
+            for (i, tc) in self.traffic.iter().enumerate() {
+                if (tc.pos - focus).len() < 45.0 {
+                    self.draw_vehicle_with(light, &self.traffic_gpu[tc.kind], &self.traffic_pose(i), &[], (tc.pos - cp).len() < 45.0, false);
+                }
+            }
+        }
+        self.renderer.end_shadow();
+    }
+
     fn draw_scene(&self) {
         let cp = self.cam_pos;
         let garage = self.state == State::Garage;
         let cars = if garage { 1 } else { self.cars.len() };
 
         // 1. отражения машин: рисуются под дорогой, сверху ляжет полупрозрачный асфальт
-        self.renderer.begin();
+        self.renderer.begin(self.post.pass());
         for i in 0..cars {
             if (self.cars[i].pos - cp).len() < 90.0 {
                 self.draw_vehicle(&self.car_gpu[self.cars[i].kind], &self.car_pose(i), &[], false, true);
@@ -988,7 +1043,7 @@ impl Game {
         // 2. мокрый асфальт: полупрозрачный в лужах
         let mut u = make_uniforms(self.view_proj());
         u.cam = [cp.x, cp.y, cp.z, 1.0];
-        self.renderer.begin();
+        self.renderer.begin(self.post.pass());
         self.renderer.blend(true);
         for m in self.world_road.iter() {
             if (m.center - cp).len() - m.radius < 1800.0 {

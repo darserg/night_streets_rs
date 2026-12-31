@@ -4,7 +4,7 @@
 //! (те же формулы, что в `light::shade_car`).
 use crate::light::LAMP_R;
 use crate::math::*;
-use crate::shaders::{FRAGMENT, VERTEX};
+use crate::shaders::{DEPTH_FRAGMENT, FRAGMENT, VERTEX};
 use macroquad::miniquad::*;
 use macroquad::window::get_internal_gl;
 use std::collections::HashMap;
@@ -63,9 +63,9 @@ pub fn parse(data: &[u8]) -> HashMap<String, Geo> {
         let len = u(take(4));
         let name = String::from_utf8_lossy(take(len)).into_owned();
         let (nv, ni) = (u(take(4)), u(take(4)));
-        // "u:" - вершины машин с UV (24 байта); UV едут в атрибуте `lit`
-        let (name, size) = match name.strip_prefix("u:") {
-            Some(n) => (n.to_string(), 24),
+        // "t:" - вершины машин с UV и касательной (28 байт); они едут в `lit` и `ldir`
+        let (name, size) = match name.strip_prefix("t:") {
+            Some(n) => (n.to_string(), 28),
             None => (name, 20),
         };
         let v = take(nv * size)
@@ -77,8 +77,8 @@ pub fn parse(data: &[u8]) -> HashMap<String, Geo> {
                     pos: [f(0), f(4), f(8)],
                     nm: [n(12), n(13), n(14), c[15]],
                     col: [c[16], c[17], c[18], c[19]],
-                    lit: if size == 24 { [c[20], c[21], c[22], c[23]] } else { [0; 4] },
-                    ldir: [128; 4],
+                    lit: if size == 28 { [c[20], c[21], c[22], c[23]] } else { [0; 4] },
+                    ldir: if size == 28 { [c[24], c[25], c[26], c[27]] } else { [128; 4] },
                 }
             })
             .collect();
@@ -131,8 +131,8 @@ pub fn load_texture(name: &str) -> TextureId {
 
 /// Меш в видеопамяти.
 pub struct Model {
-    /// свой атлас; без него рисуется белым
-    pub tex: Option<TextureId>,
+    /// свой атлас и атлас нормалей; без них - белый и плоский
+    pub tex: Option<(TextureId, TextureId)>,
     bindings: Bindings,
     count: i32,
     pub center: V3,
@@ -187,10 +187,45 @@ pub struct Uniforms {
     /// камера, w = 1 для статичного мира (свет запечён)
     pub cam: [f32; 4],
     pub lamps: [[f32; 4]; 6],
+    /// матрица источника теней; заполняется рендерером
+    pub light_vp: [f32; 16],
+}
+
+const SHADOW_SIZE: u32 = 2048;
+/// половина стороны квадрата с тенями, м
+const SHADOW_HALF: f32 = 34.0;
+/// направление на главный источник теней
+const SUN: [f32; 3] = [-0.34, 0.80, -0.49];
+
+struct ShadowMap {
+    pass: RenderPass,
+    color: TextureId,
+    pipeline: Pipeline,
+}
+
+/// Ортографическая матрица света вокруг точки `focus`.
+/// Вход - как у `view_proj`: координаты с зеркальной осью x.
+fn light_matrix(focus: V3) -> [f32; 16] {
+    let l = v3(SUN[0], SUN[1], SUN[2]).norm();
+    let right = v3(0.0, 1.0, 0.0).cross(l).norm();
+    let up = l.cross(right);
+    // привязка к сетке текселей, чтобы тени не дрожали на ходу
+    let texel = 2.0 * SHADOW_HALF / SHADOW_SIZE as f32;
+    let snap = |x: f32| (x / texel).floor() * texel;
+    let (cx, cy, cz) = (snap(focus.dot(right)), snap(focus.dot(up)), focus.dot(l));
+    let row = |a: V3, c: f32, scale: f32| [-a.x * scale, a.y * scale, a.z * scale, -c * scale];
+    let x = row(right, cx, 1.0 / SHADOW_HALF);
+    let y = row(up, cy, 1.0 / SHADOW_HALF);
+    let z = row(l, cz, -1.0 / 120.0);
+    [x[0], y[0], z[0], 0.0, x[1], y[1], z[1], 0.0, x[2], y[2], z[2], 0.0, x[3], y[3], z[3], 1.0]
 }
 
 pub struct Renderer {
     white: TextureId,
+    flat: TextureId,
+    shadow: ShadowMap,
+    light_vp: std::cell::Cell<[f32; 16]>,
+    casting: std::cell::Cell<bool>,
     pipeline: Pipeline,
     /// то же с прозрачностью - для мокрой дороги
     road: Pipeline,
@@ -202,7 +237,7 @@ impl Renderer {
         let fragment = FRAGMENT.replace("LAMP_R", &format!("{LAMP_R:.1}"));
         let f4 = |n: &str| UniformDesc::new(n, UniformType::Float4);
         let meta = ShaderMeta {
-            images: vec!["tex".to_string()],
+            images: vec!["tex".to_string(), "ntex".to_string(), "smap".to_string()],
             uniforms: UniformBlockLayout {
                 uniforms: vec![
                     UniformDesc::new("view_proj", UniformType::Mat4),
@@ -214,14 +249,23 @@ impl Renderer {
                     f4("glow"),
                     f4("cam"),
                     f4("lamps").array(6),
+                    UniformDesc::new("light_vp", UniformType::Mat4),
                 ],
             },
+        };
+        let depth_meta = ShaderMeta {
+            images: meta.images.clone(),
+            uniforms: UniformBlockLayout { uniforms: meta.uniforms.uniforms.clone() },
         };
         let shader = gl
             .quad_context
             .new_shader(ShaderSource::Glsl { vertex: VERTEX, fragment: &fragment }, meta)
             .expect("шейдер не собрался");
-        let mut pipeline = |blend: Option<BlendState>| {
+        let depth_shader = gl
+            .quad_context
+            .new_shader(ShaderSource::Glsl { vertex: VERTEX, fragment: DEPTH_FRAGMENT }, depth_meta)
+            .expect("шейдер теней не собрался");
+        let mut pipeline = |shader: ShaderId, blend: Option<BlendState>| {
             gl.quad_context.new_pipeline(
                 &[BufferLayout::default()],
                 &[
@@ -236,14 +280,47 @@ impl Renderer {
             )
         };
         let blend = BlendState::new(Equation::Add, BlendFactor::Value(BlendValue::SourceAlpha), BlendFactor::OneMinusValue(BlendValue::SourceAlpha));
-        Renderer { white: texture(1, 1, &[255; 4]), pipeline: pipeline(None), road: pipeline(Some(blend)) }
+        let (main, road, depth) = (pipeline(shader, None), pipeline(shader, Some(blend)), pipeline(depth_shader, None));
+        let params = |format| TextureParams { width: SHADOW_SIZE, height: SHADOW_SIZE, format, ..Default::default() };
+        let color = gl.quad_context.new_render_texture(params(TextureFormat::RGBA8));
+        let z = gl.quad_context.new_render_texture(params(TextureFormat::Depth));
+        gl.quad_context.texture_set_filter(color, FilterMode::Nearest, MipmapFilterMode::None);
+        let pass = gl.quad_context.new_render_pass(color, Some(z));
+        Renderer {
+            white: texture(1, 1, &[255; 4]),
+            flat: texture(1, 1, &[128, 128, 255, 255]),
+            shadow: ShadowMap { pass, color, pipeline: depth },
+            light_vp: std::cell::Cell::new(light_matrix(V3::default())),
+            casting: std::cell::Cell::new(false),
+            pipeline: main,
+            road,
+        }
+    }
+
+    /// Начать проход теней вокруг `focus`; дальше `draw` рисует глубину.
+    pub fn begin_shadow(&self, focus: V3) {
+        let mut gl = unsafe { get_internal_gl() };
+        gl.flush();
+        self.light_vp.set(light_matrix(focus));
+        self.casting.set(true);
+        gl.quad_context.begin_pass(Some(self.shadow.pass), PassAction::clear_color(1.0, 1.0, 1.0, 1.0));
+        gl.quad_context.apply_pipeline(&self.shadow.pipeline);
+    }
+
+    pub fn light_vp(&self) -> [f32; 16] {
+        self.light_vp.get()
+    }
+
+    pub fn end_shadow(&self) {
+        self.end();
+        self.casting.set(false);
     }
 
     /// Начать пачку отрисовок: всё накопленное macroquad рисуется раньше.
-    pub fn begin(&self) {
+    pub fn begin(&self, target: RenderPass) {
         let mut gl = unsafe { get_internal_gl() };
         gl.flush();
-        gl.quad_context.begin_default_pass(PassAction::Nothing);
+        gl.quad_context.begin_pass(Some(target), PassAction::Nothing);
         gl.quad_context.apply_pipeline(&self.pipeline);
     }
 
@@ -256,8 +333,13 @@ impl Renderer {
     pub fn draw(&self, m: &Model, u: &Uniforms) {
         let gl = unsafe { get_internal_gl() };
         let b = &m.bindings;
-        gl.quad_context.apply_bindings_from_slice(&b.vertex_buffers, b.index_buffer, &[m.tex.unwrap_or(self.white)]);
-        gl.quad_context.apply_uniforms(UniformsSource::table(u));
+        let (tex, ntex) = m.tex.unwrap_or((self.white, self.flat));
+        // в проходе теней саму карту теней читать нельзя
+        let shadow = if self.casting.get() { self.white } else { self.shadow.color };
+        gl.quad_context.apply_bindings_from_slice(&b.vertex_buffers, b.index_buffer, &[tex, ntex, shadow]);
+        let mut u = *u;
+        u.light_vp = self.light_vp.get();
+        gl.quad_context.apply_uniforms(UniformsSource::table(&u));
         gl.quad_context.draw(0, m.count, 1);
     }
 
