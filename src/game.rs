@@ -2,7 +2,8 @@
 use macroquad::prelude::*;
 
 use crate::car::*;
-use crate::carmodels::{self, wheel_positions, CarSpec, Rgb};
+use crate::cardata;
+use crate::carmodels::{self, CarSpec, Rgb};
 use crate::gpu::{self, Geo, Model, Renderer, Uniforms};
 use macroquad::camera::Camera;
 use std::collections::HashMap;
@@ -35,20 +36,20 @@ enum State {
     Finished,
 }
 
-struct StaticMesh {
-    mesh: Mesh,
-    center: V3,
-    radius: f32,
-}
-
 /// Меши одной модели машины (общие для всех машин этого типа).
 struct CarGpu {
     body: Model,
     lod: Model,
     spoiler: [Option<Model>; 2],
     glow: Option<Model>,
-    wheels: Vec<V3>,
+    wheels: Vec<Wheel>,
+}
+
+struct Wheel {
+    pos: V3,
     r: f32,
+    /// родное колесо модели
+    stock: Model,
 }
 
 /// Как нарисовать машину: положение и тюнинг.
@@ -80,51 +81,65 @@ fn mqv(p: V3) -> Vec3 {
     vec3(-p.x, p.y, p.z)
 }
 
-fn col4(c: [f32; 4]) -> Color {
-    Color::new(c[0], c[1], c[2], c[3])
-}
-
 fn fmt_time(t: f32) -> String {
     let m = (t / 60.0) as i32;
     format!("{}:{:05.2}", m, t - (m as f32) * 60.0)
 }
 
-fn make_static(chunks: &[Chunk]) -> Vec<StaticMesh> {
-    chunks
-        .iter()
-        .map(|c| {
-            let vertices: Vec<Vertex> = c
-                .verts
-                .iter()
-                .map(|v| Vertex::new(-v.p[0], v.p[1], v.p[2], v.uv[0], v.uv[1], col4(v.c)))
-                .collect();
-            StaticMesh {
-                mesh: Mesh { vertices, indices: c.idx.clone(), texture: None },
-                center: c.center,
-                radius: c.radius,
-            }
-        })
-        .collect()
-}
-
-fn load_car(id: &str, spec: &CarSpec, kind: usize) -> CarGpu {
+fn load_car(id: &str) -> CarGpu {
+    let data = cardata::get(id);
     let groups = gpu::load(&format!("{id}.nsm"));
-    let model = |n: &str| groups.get(n).and_then(Model::new);
+    let tex = gpu::load_texture(&format!("{id}.png"));
+    let model = |n: &str| {
+        let mut m = groups.get(n).and_then(Model::new)?;
+        m.tex = Some(tex);
+        Some(m)
+    };
     CarGpu {
         body: model("body").expect("в меше нет кузова"),
         lod: model("lod").expect("в меше нет упрощённого кузова"),
         spoiler: [model("sp1"), model("sp2")],
         glow: model("glow"),
-        wheels: if spec.body.is_empty() { box_wheels(spec, kind) } else { wheel_positions(spec) },
-        r: spec.r,
+        wheels: data
+            .wheels
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Wheel { pos: v3(w[0], w[1], w[2]), r: w[3], stock: model(&format!("wheel{i}")).expect("в меше нет колеса") })
+            .collect(),
     }
 }
 
-/// Колёса фургона (kind 2) и грузовика (kind 3).
-fn box_wheels(spec: &CarSpec, kind: usize) -> Vec<V3> {
-    let zs: &[f32] = if kind == 2 { &[1.6, -1.6] } else { &[2.4, -1.6, -2.6] };
-    let half = spec.w / 2.0 - 0.103;
-    zs.iter().flat_map(|&z| [v3(-half, spec.r, z), v3(half, spec.r, z)]).collect()
+/// Записать в вершину освещённость фонарей (и постоянную добавку `glow`).
+fn light_vertex(v: &mut gpu::Vtx, p: V3, n: V3, lamps: &[V3], glow: f32) {
+    let (e, dir) = bake(p, n, lamps);
+    for k in 0..3 {
+        v.lit[k] = ((e[k] + glow) / 4.0 * 255.0).min(255.0) as u8;
+    }
+    let d = gpu::pack_dir(dir);
+    v.ldir = [d[0], d[1], d[2], 0];
+}
+
+/// Дорога из `world.rs` -> меш для PBR-шейдера.
+fn build_road(chunks: &[Chunk], lamps: &[V3]) -> Vec<Model> {
+    chunks
+        .iter()
+        .filter_map(|c| {
+            let near: Vec<V3> = lamps.iter().cloned().filter(|l| (*l - c.center).len() < c.radius + LAMP_R).collect();
+            let up = v3(0.0, 1.0, 0.0);
+            let nd = gpu::pack_dir(up);
+            let v = c
+                .verts
+                .iter()
+                .map(|x| {
+                    let half = |k: usize| (x.c[k] * 127.5).round().clamp(0.0, 255.0) as u8;
+                    let mut vtx = gpu::Vtx { pos: x.p, nm: [nd[0], nd[1], nd[2], gpu::M_ASPHALT], col: [half(0), half(1), half(2), 0], lit: [0; 4], ldir: [128; 4] };
+                    light_vertex(&mut vtx, v3(x.p[0], x.p[1], x.p[2]), up, &near, 0.0);
+                    vtx
+                })
+                .collect();
+            Model::new(&Geo { v, i: c.idx.iter().map(|&i| i as u32).collect() })
+        })
+        .collect()
 }
 
 /// Расставить объекты и склеить их в куски по клеткам 120 м; свет фонарей запекается в цвет.
@@ -158,24 +173,22 @@ fn merge_props(props: &[Prop], lib: &HashMap<String, Geo>, lamps: &[V3], suffix:
         let turn = |v: V3| v3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
         for v in g.v.iter() {
             let pos = turn(v3(v.pos[0] * p.scale.x, v.pos[1] * p.scale.y, v.pos[2] * p.scale.z)) + p.pos;
-            let n = turn(v3(v.nm[0] / p.scale.x, v.nm[1] / p.scale.y, v.nm[2] / p.scale.z)).norm();
-            let mut albedo = [v.col[0], v.col[1], v.col[2]];
-            if v.col[3] as u8 == gpu::T_WINDOW {
-                albedo = [albedo[0] * p.tint[0], albedo[1] * p.tint[1], albedo[2] * p.tint[2]];
-            }
-            let col = if v.nm[3] == gpu::M_EMISSIVE {
-                albedo
-            } else {
-                let mut lit = bake(pos, n, albedo, &near);
-                if tower {
-                    // город подсвечен собственным заревом
-                    for k in 0..3 {
-                        lit[k] = lit[k].max(albedo[k] * 0.42);
-                    }
+            let local = gpu::unpack_dir(v.nm);
+            let n = turn(v3(local.x / p.scale.x, local.y / p.scale.y, local.z / p.scale.z)).norm();
+            let mut col = v.col;
+            if col[3] == gpu::T_WINDOW {
+                for k in 0..3 {
+                    col[k] = (col[k] as f32 * p.tint[k]).min(255.0) as u8;
                 }
-                lit
-            };
-            out.v.push(gpu::Vtx { pos: [pos.x, pos.y, pos.z], nm: [n.x, n.y, n.z, gpu::M_EMISSIVE], col: [col[0], col[1], col[2], 0.0] });
+            }
+            col[3] = 0;
+            let nd = gpu::pack_dir(n);
+            let mut vtx = gpu::Vtx { pos: [pos.x, pos.y, pos.z], nm: [nd[0], nd[1], nd[2], v.nm[3]], col, lit: [0; 4], ldir: [128; 4] };
+            if v.nm[3] != gpu::M_EMISSIVE {
+                // свет города: башни подсвечены снизу собственным заревом
+                light_vertex(&mut vtx, pos, n, &near, if tower { 0.22 } else { 0.0 });
+            }
+            out.v.push(vtx);
         }
         out.i.extend(g.i.iter().map(|i| i + base));
     }
@@ -385,7 +398,7 @@ pub struct Game {
     scenery: Vec<Scenery>,
     scenery_lib: HashMap<String, Geo>,
     renderer: Renderer,
-    world_road: Vec<StaticMesh>,
+    world_road: Vec<Model>,
     lamps: Vec<Lamp>,
     cars: Vec<Car>,
     car_gpu: Vec<CarGpu>,
@@ -429,11 +442,10 @@ impl Game {
         let track = Track::new(&tracks[save.track]);
         let loaded_track = save.track;
         let view_kind = save.car;
-        let car_ids = ["focus", "cobalt", "gt3000", "evo9", "z350", "rx7", "supra", "r34"];
-        let car_gpu = car_ids.iter().enumerate().map(|(i, id)| load_car(id, &specs[i], i)).collect();
-        let traffic_gpu = ["sedan", "hatch", "van", "truck"].iter().enumerate().map(|(i, id)| load_car(id, &tspecs[i], i)).collect();
+        let car_gpu = carmodels::CAR_IDS.iter().map(|id| load_car(id)).collect();
+        let traffic_gpu = carmodels::TRAFFIC_IDS.iter().map(|id| load_car(id)).collect();
         let wheels = gpu::load("wheels.nsm");
-        let wheel_gpu = (0..4).map(|i| Model::new(&wheels[&format!("wheel{i}")]).expect("пустое колесо")).collect();
+        let wheel_gpu = (0..3).map(|i| Model::new(&wheels[&format!("wheel{i}")]).expect("пустое колесо")).collect();
         let mut g = Game {
             save,
             specs,
@@ -497,10 +509,10 @@ impl Game {
     /// Мир текущей трассы: меши, трафик, мини-карта.
     fn build_scene(&mut self) {
         let w = build_world(&self.track);
-        self.world_road = make_static(&w.road);
         self.lamps = w.lamps;
         let lamp_pos: Vec<V3> = self.lamps.iter().map(|l| l.pos).collect();
         let t0 = get_time();
+        self.world_road = build_road(&w.road, &lamp_pos);
         self.scenery = build_scenery(&w.props, &self.scenery_lib, &lamp_pos);
         let tris: usize = w.props.iter().filter_map(|p| self.scenery_lib.get(p.name)).map(|g| g.i.len() / 3).sum();
         info!("окружение: {} объектов, {} треугольников, {:.2} c", w.props.len(), tris, get_time() - t0);
@@ -913,7 +925,7 @@ impl Game {
             rim: if truck { [0.6, 0.61, 0.63] } else { [0.72, 0.73, 0.75] },
             glow: None,
             spoiler: 0,
-            wheel: if truck { 3 } else { 1 },
+            wheel: 1,
         }
     }
 
@@ -940,9 +952,15 @@ impl Game {
             self.renderer.draw(glow, &u);
         }
         for w in m.wheels.iter() {
-            let side = if w.x < 0.0 { -1.0 } else { 1.0 };
-            set_transform(&mut u, &Xf::new(p.pos, p.heading, p.roll, p.spin, *w), v3(side, m.r, m.r));
-            self.renderer.draw(&self.wheel_gpu[p.wheel], &u);
+            // "Stock" (и трафик) - колёса самой модели, остальные стили - общие
+            if p.wheel == 1 {
+                set_transform(&mut u, &Xf::new(p.pos, p.heading, p.roll, p.spin, w.pos), one);
+                self.renderer.draw(&w.stock, &u);
+            } else {
+                let side = if w.pos.x < 0.0 { -1.0 } else { 1.0 };
+                set_transform(&mut u, &Xf::new(p.pos, p.heading, p.roll, p.spin, w.pos), v3(side, w.r, w.r));
+                self.renderer.draw(&self.wheel_gpu[p.wheel], &u);
+            }
         }
     }
 
@@ -967,17 +985,20 @@ impl Game {
         }
         self.renderer.end();
 
-        // 2. мокрый асфальт (чуть прозрачный)
-        for sm in self.world_road.iter() {
-            if (sm.center - cp).len() - sm.radius < 1800.0 {
-                draw_mesh(&sm.mesh);
+        // 2. мокрый асфальт: полупрозрачный в лужах
+        let mut u = make_uniforms(self.view_proj());
+        u.cam = [cp.x, cp.y, cp.z, 1.0];
+        self.renderer.begin();
+        self.renderer.blend(true);
+        for m in self.world_road.iter() {
+            if (m.center - cp).len() - m.radius < 1800.0 {
+                self.renderer.draw(m, &u);
             }
         }
+        self.renderer.blend(false);
 
         // 3. объекты из Blender и машины
-        self.renderer.begin();
         let fwd = (self.cam_target - cp).norm();
-        let u = make_uniforms(self.view_proj());
         for sc in self.scenery.iter() {
             let d = sc.model.center - cp;
             if d.len() - sc.model.radius < sc.range && d.dot(fwd) > -sc.model.radius {
@@ -1150,9 +1171,6 @@ impl Game {
                     continue;
                 }
                 let sp = &self.tspecs[tc.kind];
-                if sp.body.is_empty() {
-                    continue;
-                }
                 let xf = Xf::new(tc.pos, tc.heading + tc.kick * 3.0, 0.0, 0.0, V3::default());
                 for &sx in [-1.0f32, 1.0].iter() {
                     let tail = xf.apply([sx * sp.tail[0], sp.tail[1], -sp.l / 2.0 - 0.05]);

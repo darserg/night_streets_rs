@@ -1,14 +1,11 @@
-//! Геометрия мира с запечённым светом: дорога (мокрая, чуть прозрачная),
-//! отбойники, срезки, арка, фонари, город.
-use crate::light::*;
+//! Геометрия мира: дорога, срезки и расстановка объектов (отбойники, арка,
+//! фонари, деревья, город).
 use crate::math::*;
 use crate::mesh::{Chunk, ChunkBuilder, Vert};
 use crate::track::*;
 
 /// true - неоновые отбойники, false - бетонные с оранжево-белыми полосами
 pub const NEON_WALLS: bool = false;
-/// Прозрачность асфальта: сквозь него видно отражение машин (эффект мокрой дороги).
-pub const ROAD_ALPHA: f32 = 0.74;
 
 pub struct Lamp {
     pub pos: V3,
@@ -38,7 +35,7 @@ fn barrier(a: V3, b: V3, height: f32, stripe: Rgb) -> Prop {
 }
 
 pub struct WorldMesh {
-    /// асфальт (прозрачный, рисуется после отражений)
+    /// асфальт: в вершинах альбедо; рисуется после отражений
     pub road: Vec<Chunk>,
     pub props: Vec<Prop>,
     pub lamps: Vec<Lamp>,
@@ -52,20 +49,13 @@ fn vert(p: V3, c: [f32; 4]) -> Vert {
     Vert { p: [p.x, p.y, p.z], uv: [0.0, 0.0], c }
 }
 
-/// Вершина прозрачной дороги: цвет подобран так, чтобы вместе с фоном дать нужный.
-fn rv(p: V3, albedo: Rgb, lamps: &[V3], bg: Rgb) -> Vert {
-    let up = v3(0.0, 1.0, 0.0);
-    let b = bake(p, up, albedo, lamps);
-    let mut c = [0.0f32; 4];
-    for i in 0..3 {
-        c[i] = ((b[i] - bg[i] * (1.0 - ROAD_ALPHA)) / ROAD_ALPHA).max(0.0).min(1.0);
-    }
-    c[3] = ROAD_ALPHA;
-    vert(p, c)
+/// Вершина дороги: только цвет поверхности, освещает её PBR-шейдер.
+fn rv(p: V3, albedo: Rgb) -> Vert {
+    vert(p, [albedo[0], albedo[1], albedo[2], 1.0])
 }
 
-fn quad_road(cb: &mut ChunkBuilder, pts: [V3; 4], albedo: Rgb, lamps: &[V3], bg: Rgb) {
-    let v: Vec<Vert> = pts.iter().map(|p| rv(*p, albedo, lamps, bg)).collect();
+fn quad_road(cb: &mut ChunkBuilder, pts: [V3; 4], albedo: Rgb) {
+    let v: Vec<Vert> = pts.iter().map(|p| rv(*p, albedo)).collect();
     cb.push(&v);
 }
 
@@ -73,7 +63,6 @@ pub fn build_world(tr: &Track) -> WorldMesh {
     let spec = &tr.spec;
     let h = ROAD_HALF;
     let m = tr.m;
-    let bg = spec.sky;
 
     // фонари: каждые 14 точек трассы с обеих сторон
     let mut lamps: Vec<Lamp> = Vec::new();
@@ -86,9 +75,7 @@ pub fn build_world(tr: &Track) -> WorldMesh {
         }
         i += 14;
     }
-    let lamp_pos: Vec<V3> = lamps.iter().map(|l| l.pos).collect();
-    let lp = &lamp_pos[..];
-
+    
     let mut road_cb = ChunkBuilder::new();
     let mut props: Vec<Prop> = Vec::new();
     let (ar, ag, ab) = (spec.asphalt[0] as f32 / 255.0, spec.asphalt[1] as f32 / 255.0, spec.asphalt[2] as f32 / 255.0);
@@ -127,7 +114,7 @@ pub fn build_world(tr: &Track) -> WorldMesh {
             if k == 5 && i % 8 < 4 {
                 alb = yellow;
             }
-            quad_road(&mut road_cb, [p + r * o0, p + r * o1, q + s * o1, q + s * o0], alb, lp, bg);
+            quad_road(&mut road_cb, [p + r * o0, p + r * o1, q + s * o1, q + s * o0], alb);
         }
         for &sd in [-1.0f32, 1.0].iter() {
             if tr.gap[i] as f32 == sd {
@@ -162,8 +149,6 @@ pub fn build_world(tr: &Track) -> WorldMesh {
                 &mut road_cb,
                 [p - r * hs + up, p + r * hs + up, q + s * hs + up, q - s * hs + up],
                 [0.21 + tint, 0.19 + tint, 0.17 + tint],
-                lp,
-                bg,
             );
             if k >= 9 && k + 11 <= n {
                 for &sd in [-1.0f32, 1.0].iter() {

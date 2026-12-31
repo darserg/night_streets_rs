@@ -19,7 +19,7 @@ pub static STATS: [KindStats; KIND_COUNT] = [
     KindStats { name: "Ford Focus II", price: 0, accel: 1.00, top: 0.92, grip: 0.4 },
     KindStats { name: "Chevrolet Cobalt SS", price: 6000, accel: 1.06, top: 0.96, grip: 0.0 },
     KindStats { name: "Mitsubishi 3000GT", price: 12000, accel: 1.15, top: 1.06, grip: 0.2 },
-    KindStats { name: "Mitsubishi Evo IX", price: 20000, accel: 1.22, top: 1.04, grip: 1.0 },
+    KindStats { name: "Mitsubishi Evo V", price: 20000, accel: 1.22, top: 1.04, grip: 1.0 },
     KindStats { name: "Nissan 350Z", price: 26000, accel: 1.20, top: 1.08, grip: 0.3 },
     KindStats { name: "Mazda RX-7 FD", price: 32000, accel: 1.22, top: 1.07, grip: 0.5 },
     KindStats { name: "Toyota Supra A80", price: 40000, accel: 1.32, top: 1.14, grip: 0.2 },
@@ -61,7 +61,7 @@ pub const GLOW_COLORS: [(&str, Option<Rgb>); 9] = [
     ("Blue", Some(rgb!(50, 90, 255))),
     ("Off", None),
 ];
-pub const RIM_STYLES: [&str; 3] = ["Disc", "Spoke", "Turbine"];
+pub const RIM_STYLES: [&str; 3] = ["Disc", "Stock", "Turbine"];
 pub const SPOILERS: [&str; 3] = ["None", "Lip", "GT Wing"];
 
 #[derive(Clone, Copy, Default)]

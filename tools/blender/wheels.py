@@ -1,9 +1,9 @@
-"""High-poly машины и колёса. Вход: target/blender/cars.json (см. src/export.rs).
+"""Сменные колёса (стили Disc и Turbine): `assets/wheels.nsm`.
 
-    python tools/blender/cars.py [--blend target/blender/cars.blend]
-(нужен Blender 4.2+ или `pip install bpy`)
+    python tools/blender/wheels.py
+(нужен Blender 4.2+ или `pip install bpy`). Кузова берутся из готовых моделей,
+см. import_models.py.
 """
-import json
 import math
 import os
 import sys
@@ -11,87 +11,6 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import *  # noqa: E402,F403
-
-PAINT_MARK = (0.5, 0.25, 0.75)
-
-
-def mat_for(rgb, m, group):
-    if group == "glow":
-        return material(EMIT, (1, 1, 1), GLOW)
-    k = rgb[0] / PAINT_MARK[0]
-    if k > 0.01 and all(abs(rgb[i] - PAINT_MARK[i] * k) < 0.003 for i in range(3)):
-        return material(m, (k, k, k), BODY)
-    return material(m, rgb)
-
-
-def mesh_from_polys(name, polys, group):
-    bm = bmesh.new()
-    mats, slots = [], {}
-    for q in polys:
-        vs = [bm.verts.new((v[0], v[2], v[1])) for v in q]
-        mat = mat_for(q[0][3:6], q[0][6], group)
-        if mat.name not in slots:
-            slots[mat.name] = len(mats)
-            mats.append(mat)
-        try:
-            f = bm.faces.new(vs)
-            f.material_index = slots[mat.name]
-        except ValueError:
-            pass
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0015)
-    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=0.0005)
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-    return obj_from_bm(name, bm, mats)
-
-
-def subdivide(ob, levels, sharp):
-    """Catmull-Clark; рёбра круче `sharp` градусов остаются чёткими (crease)."""
-    bm = bmesh.new()
-    bm.from_mesh(ob.data)
-    crease = bm.edges.layers.float.get("crease_edge") or bm.edges.layers.float.new("crease_edge")
-    for e in bm.edges:
-        if len(e.link_faces) != 2 or e.calc_face_angle(0) > math.radians(sharp):
-            e[crease] = 0.85
-    bm.to_mesh(ob.data)
-    bm.free()
-    modifier(ob, "SUBSURF", levels=levels, render_levels=levels)
-
-
-def cut_arches(shell, spec):
-    """Настоящие колёсные ниши: вырезаем цилиндры из замкнутого кузова."""
-    dark = material(PLASTIC, (0.015, 0.015, 0.02))
-    shell.data.materials.append(dark)
-    r, wb = spec["r"], spec["wb"]
-    for z in (wb / 2, -wb / 2):
-        for sx in (-1, 1):
-            cut = cylinder("cut", (sx * 0.56, z, r), (sx * 1.4, z, r), r + 0.065, dark, seg=64)
-            mod = modifier(shell, "BOOLEAN", operation="DIFFERENCE", object=cut, solver="EXACT")
-            mod.material_mode = "TRANSFER"
-            cut.hide_render = True
-            cut.hide_viewport = True
-            cut["helper"] = True
-
-
-def build_car(cid, spec):
-    groups = {}
-    for gname, polys in spec["groups"].items():
-        if not polys:
-            continue
-        if gname in ("shell", "cabin"):
-            ob = mesh_from_polys(f"{cid}_{gname}", polys, gname)
-            subdivide(ob, 3 if gname == "shell" else 3, 36 if gname == "shell" else 24)
-            if gname == "shell":
-                cut_arches(ob, spec)
-            shade(ob, 42)
-            groups.setdefault("body", []).append(ob)
-            continue
-        # детали: коробки получают фаски, накладки остаются как есть
-        ob = mesh_from_polys(f"{cid}_{gname}", polys, gname)
-        big = spec["box"]
-        modifier(ob, "BEVEL", width=0.03 if big else 0.008, segments=6 if big else 3, limit_method="ANGLE", angle_limit=math.radians(50), use_clamp_overlap=True)
-        shade(ob, 50)
-        groups.setdefault("body" if gname == "detail" else gname, []).append(ob)
-    return groups
 
 
 # ------------------------------- колёса -------------------------------
@@ -209,29 +128,10 @@ def build_wheel(style):
 
 def main():
     reset()
-    data = json.load(open(os.path.join(ROOT, "target", "blender", "cars.json")))
-    os.makedirs(os.path.join(ROOT, "assets"), exist_ok=True)
-    total, scene = 0, {}
-    for cid, spec in data.items():
-        groups = build_car(cid, spec)
-        packed = {g: collect(obs) for g, obs in groups.items()}
-        # облегчённый кузов: для отражений в асфальте и дальних машин
-        for ob in groups["body"]:
-            for mod in ob.modifiers:
-                if mod.type == "SUBSURF":
-                    mod.levels = 1
-                elif mod.type == "BEVEL":
-                    mod.show_viewport = False
-        packed["lod"] = collect(groups["body"])
-        write_nsm(os.path.join(ROOT, "assets", f"{cid}.nsm"), packed)
-        print(cid, {g: (len(v), len(i) // 3) for g, (v, i) in packed.items()}, flush=True)
-        scene[cid] = groups
     wheels = {f"wheel{s}": build_wheel(s) for s in range(4)}
     packed = {g: collect(obs) for g, obs in wheels.items()}
     write_nsm(os.path.join(ROOT, "assets", "wheels.nsm"), packed)
     print({g: (len(v), len(i) // 3) for g, (v, i) in packed.items()})
-    if "--blend" in sys.argv:
-        bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(sys.argv[sys.argv.index("--blend") + 1]))
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ import bmesh
 import numpy as np
 from mathutils import Matrix, Vector
 
-PAINT, GLASS, PLASTIC, TIRE, RIM, EMIT = range(6)
+PAINT, GLASS, PLASTIC, TIRE, RIM, EMIT, METAL, CONCRETE, FOLIAGE = range(9)
 FIXED, BODY, RIMC, GLOW, WINDOW = range(5)
 
 
@@ -40,9 +40,12 @@ def material(m, color, tint=FIXED):
     lin = [max(0.0, min(1.0, c)) ** 2.2 for c in base]
     p = mat.node_tree.nodes["Principled BSDF"]
     p.inputs["Base Color"].default_value = (*lin, 1)
-    rough = {PAINT: 0.25, GLASS: 0.05, PLASTIC: 0.6, TIRE: 0.85, RIM: 0.22, EMIT: 0.5}[m]
+    # те же значения, что в src/shaders.rs
+    rough = {PAINT: 0.38, GLASS: 0.06, PLASTIC: 0.52, TIRE: 0.86, RIM: 0.26, EMIT: 0.5, METAL: 0.42, CONCRETE: 0.82, FOLIAGE: 0.68}[m]
     p.inputs["Roughness"].default_value = rough
-    p.inputs["Metallic"].default_value = 1.0 if m == RIM else (0.35 if m == PAINT else 0.0)
+    p.inputs["Metallic"].default_value = {RIM: 1.0, METAL: 0.85, PAINT: 0.55}.get(m, 0.0)
+    p.inputs["Coat Weight"].default_value = 1.0 if m == PAINT else 0.0
+    p.inputs["Coat Roughness"].default_value = 0.08
     if m == EMIT:
         p.inputs["Emission Color"].default_value = (*lin, 1)
         p.inputs["Emission Strength"].default_value = 3.0
