@@ -213,6 +213,7 @@ fn make_uniforms(view_proj: [f32; 16]) -> Uniforms {
         cam: [0.0; 4],
         lamps: [[0.0; 4]; 6],
         light_vp: [0.0; 16],
+        screen: [0.0; 4],
     }
 }
 
@@ -407,6 +408,9 @@ pub struct Game {
     scenery_lib: HashMap<String, Geo>,
     renderer: Renderer,
     post: Post,
+    /// очередная грань карты окружения и счётчик кадров
+    probe_face: usize,
+    frame: u64,
     world_road: Vec<Model>,
     lamps: Vec<Lamp>,
     cars: Vec<Car>,
@@ -466,6 +470,8 @@ impl Game {
             scenery_lib: gpu::load("scenery.nsm"),
             renderer: Renderer::new(),
             post: Post::new(),
+            probe_face: 0,
+            frame: 0,
             world_road: Vec::new(),
             lamps: Vec::new(),
             cars: Vec::new(),
@@ -867,7 +873,10 @@ impl Game {
 
     pub fn draw(&mut self) {
         self.post.resize();
+        self.renderer.resize(screen_width() as u32, screen_height() as u32);
+        self.draw_probe();
         self.draw_shadows();
+        self.draw_reflection();
         set_camera(&Camera3D {
             position: mqv(self.cam_pos),
             target: mqv(self.cam_target),
@@ -949,12 +958,13 @@ impl Game {
 
     /// Машина с колёсами. `mirror` - отражение в мокром асфальте.
     fn draw_vehicle(&self, m: &CarGpu, p: &Pose, lamps: &[V3], detail: bool, mirror: bool) {
-        self.draw_vehicle_with(self.view_proj(), m, p, lamps, detail, mirror);
+        self.draw_vehicle_with(self.view_proj(), m, p, lamps, detail, if mirror { 1.0 } else { 0.0 });
     }
 
-    fn draw_vehicle_with(&self, view_proj: [f32; 16], m: &CarGpu, p: &Pose, lamps: &[V3], detail: bool, mirror: bool) {
+    /// `pass`: 0 - обычный, 1 - отражение в асфальте, 2 - карта окружения.
+    fn draw_vehicle_with(&self, view_proj: [f32; 16], m: &CarGpu, p: &Pose, lamps: &[V3], detail: bool, pass: f32) {
         let mut u = make_uniforms(view_proj);
-        u.paint = [p.body[0], p.body[1], p.body[2], if mirror { 1.0 } else { 0.0 }];
+        u.paint = [p.body[0], p.body[1], p.body[2], pass];
         u.rim = [p.rim[0], p.rim[1], p.rim[2], lamps.len().min(6) as f32];
         let g = p.glow.unwrap_or_default();
         u.glow = [g[0], g[1], g[2], if detail { 1.0 } else { 0.0 }];
@@ -964,7 +974,7 @@ impl Game {
         }
         let one = v3(1.0, 1.0, 1.0);
         set_transform(&mut u, &Xf::new(p.pos, p.heading, p.roll, 0.0, V3::default()), one);
-        self.renderer.draw(if mirror || !detail { &m.lod } else { &m.body }, &u);
+        self.renderer.draw(if !detail { &m.lod } else { &m.body }, &u);
         if p.spoiler > 0 {
             if let Some(sp) = &m.spoiler[(p.spoiler as usize - 1).min(1)] {
                 self.renderer.draw(sp, &u);
@@ -1006,17 +1016,84 @@ impl Game {
         let light = self.renderer.light_vp();
         for i in 0..if garage { 1 } else { self.cars.len() } {
             if (self.cars[i].pos - focus).len() < 45.0 {
-                self.draw_vehicle_with(light, &self.car_gpu[self.cars[i].kind], &self.car_pose(i), &[], true, false);
+                self.draw_vehicle_with(light, &self.car_gpu[self.cars[i].kind], &self.car_pose(i), &[], true, 0.0);
             }
         }
         if !garage {
             for (i, tc) in self.traffic.iter().enumerate() {
                 if (tc.pos - focus).len() < 45.0 {
-                    self.draw_vehicle_with(light, &self.traffic_gpu[tc.kind], &self.traffic_pose(i), &[], (tc.pos - cp).len() < 45.0, false);
+                    self.draw_vehicle_with(light, &self.traffic_gpu[tc.kind], &self.traffic_pose(i), &[], (tc.pos - cp).len() < 45.0, 0.0);
                 }
             }
         }
-        self.renderer.end_shadow();
+        self.renderer.end();
+    }
+
+    /// Обновить две грани карты окружения вокруг машины игрока (все шесть - за три кадра).
+    fn draw_probe(&mut self) {
+        let origin = self.cars[0].pos + v3(0.0, 1.0, 0.0);
+        for _ in 0..if self.probe_face == 0 && self.frame == 0 { 6 } else { 2 } {
+            let face = self.probe_face;
+            self.probe_face = (face + 1) % 6;
+            let view = self.renderer.begin_probe(face, origin);
+            let mut u = make_uniforms(view);
+            u.cam = [origin.x, origin.y, origin.z, 1.0];
+            u.paint[3] = 2.0;
+            for sc in self.scenery.iter() {
+                if (sc.model.center - origin).len() - sc.model.radius < 180.0 {
+                    self.renderer.draw(sc.far.as_ref().unwrap_or(&sc.model), &u);
+                }
+            }
+            if self.state != State::Garage {
+                for (i, tc) in self.traffic.iter().enumerate() {
+                    if (tc.pos - origin).len() < 40.0 {
+                        let mut pose = self.traffic_pose(i);
+                        pose.glow = None;
+                        self.draw_vehicle_with(view, &self.traffic_gpu[tc.kind], &pose, &[], false, 2.0);
+                    }
+                }
+                for i in 1..self.cars.len() {
+                    if (self.cars[i].pos - origin).len() < 40.0 {
+                        self.draw_vehicle_with(view, &self.car_gpu[self.cars[i].kind], &self.car_pose(i), &[], false, 2.0);
+                    }
+                }
+            }
+            self.renderer.end();
+        }
+        self.frame += 1;
+    }
+
+    /// Зеркальная копия машин и города для мокрого асфальта.
+    fn draw_reflection(&self) {
+        let cp = self.cam_pos;
+        let garage = self.state == State::Garage;
+        let fwd = (self.cam_target - cp).norm();
+        let view = self.view_proj();
+        self.renderer.begin_reflection();
+        let mut u = make_uniforms(view);
+        u.cam = [cp.x, cp.y, cp.z, 1.0];
+        u.paint[3] = 1.0;
+        for sc in self.scenery.iter() {
+            let d = sc.model.center - cp;
+            if d.len() - sc.model.radius < 280.0 && d.dot(fwd) > -sc.model.radius {
+                self.renderer.draw(sc.far.as_ref().unwrap_or(&sc.model), &u);
+            }
+        }
+        for i in 0..if garage { 1 } else { self.cars.len() } {
+            if (self.cars[i].pos - cp).len() < 90.0 {
+                let near = self.near_lamps(self.cars[i].pos);
+                self.draw_vehicle_with(view, &self.car_gpu[self.cars[i].kind], &self.car_pose(i), &near, false, 1.0);
+            }
+        }
+        if !garage {
+            for (i, tc) in self.traffic.iter().enumerate() {
+                if (tc.pos - cp).len() < 80.0 {
+                    let near = self.near_lamps(tc.pos);
+                    self.draw_vehicle_with(view, &self.traffic_gpu[tc.kind], &self.traffic_pose(i), &near, false, 1.0);
+                }
+            }
+        }
+        self.renderer.end();
     }
 
     fn draw_scene(&self) {
@@ -1024,33 +1101,15 @@ impl Game {
         let garage = self.state == State::Garage;
         let cars = if garage { 1 } else { self.cars.len() };
 
-        // 1. отражения машин: рисуются под дорогой, сверху ляжет полупрозрачный асфальт
-        self.renderer.begin(self.post.pass());
-        for i in 0..cars {
-            if (self.cars[i].pos - cp).len() < 90.0 {
-                self.draw_vehicle(&self.car_gpu[self.cars[i].kind], &self.car_pose(i), &[], false, true);
-            }
-        }
-        if !garage {
-            for (i, tc) in self.traffic.iter().enumerate() {
-                if (tc.pos - cp).len() < 70.0 {
-                    self.draw_vehicle(&self.traffic_gpu[tc.kind], &self.traffic_pose(i), &[], false, true);
-                }
-            }
-        }
-        self.renderer.end();
-
-        // 2. мокрый асфальт: полупрозрачный в лужах
+        // мокрый асфальт: отражения берутся из `draw_reflection`
         let mut u = make_uniforms(self.view_proj());
         u.cam = [cp.x, cp.y, cp.z, 1.0];
         self.renderer.begin(self.post.pass());
-        self.renderer.blend(true);
         for m in self.world_road.iter() {
             if (m.center - cp).len() - m.radius < 1800.0 {
                 self.renderer.draw(m, &u);
             }
         }
-        self.renderer.blend(false);
 
         // 3. объекты из Blender и машины
         let fwd = (self.cam_target - cp).norm();
@@ -1138,7 +1197,7 @@ impl Game {
             let side = v3(-dir.z, 0.0, dir.x);
             let ls = 1.2 + 0.04 * dp;
             let ws = 0.28 + 0.006 * dp;
-            let a = (1.0 - dist / 200.0).max(0.0) * 0.45 * ((dp - 7.0) / 8.0).min(1.0);
+            let a = (1.0 - dist / 200.0).max(0.0) * 0.14 * ((dp - 7.0) / 8.0).min(1.0);
             let e0 = pr + dir * (ls * 0.5);
             let e1 = pr - dir * ls;
             let col = [1.0f32, 0.78, 0.52];

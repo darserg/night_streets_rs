@@ -36,7 +36,7 @@ void main() {
     vec3 tl = (ldir.xyz - 128.0) / 127.0;
     vec3 tw = vec3(dot(r0.xyz, tl), dot(r1.xyz, tl), dot(r2.xyz, tl));
     float hand = ldir.w > 200.0 ? 1.0 : (ldir.w < 50.0 ? -1.0 : 0.0);
-    if (paint.w > 0.5) { w.y = -w.y; n.y = -n.y; tw.y = -tw.y; hand = -hand; }
+    if (paint.w > 0.5 && paint.w < 1.5) { w.y = -w.y; n.y = -n.y; tw.y = -tw.y; hand = -hand; }
     tg = vec4(tw, cam.w > 0.5 ? 0.0 : hand);
     int t = int(col.a + 0.5);
     vec3 c = col.rgb / 127.5;
@@ -70,7 +70,9 @@ void main() {
 /// `LAMP_R` подставляется из `light.rs`.
 pub const FRAGMENT: &str = r#"#version 100
 precision highp float;
-uniform vec4 paint, rim, glow, cam;
+uniform vec4 paint, rim, glow, cam, screen;
+uniform sampler2D refl;
+uniform sampler2D probe;
 uniform vec4 lamps[6];
 uniform sampler2D tex;
 uniform sampler2D ntex;
@@ -122,6 +124,55 @@ vec3 env(vec3 r, float rough) {
     c = mix(c, mix(GROUND, SKY, y * 0.5 + 0.5) * 1.3, rough);
     c += MOON * pow(max(dot(r, MOON_DIR), 0.0), mix(600.0, 8.0, rough)) * mix(5.0, 0.3, rough);
     return c;
+}
+
+// что видно из машины в направлении r: снятые грани (FACES в gpu.rs), в небе - env()
+vec3 surround(vec3 r, float rough) {
+    vec3 sky = env(r, rough);
+    if (screen.z < 0.5) return sky;
+    vec3 a = abs(r);
+    vec2 uv;
+    float face;
+    if (a.x >= a.y && a.x >= a.z) {
+        face = r.x > 0.0 ? 0.0 : 1.0;
+        uv = vec2(r.x > 0.0 ? -r.z : r.z, r.y) / a.x;
+    } else if (a.y >= a.z) {
+        face = r.y > 0.0 ? 2.0 : 3.0;
+        uv = vec2(r.x, r.y > 0.0 ? -r.z : r.z) / a.y;
+    } else {
+        face = r.z > 0.0 ? 4.0 : 5.0;
+        uv = vec2(r.z > 0.0 ? r.x : -r.x, r.y) / a.z;
+    }
+    vec2 cell = vec2(mod(face, 3.0), floor(face / 3.0));
+    vec2 p = clamp(uv * 0.5 + 0.5, 0.004, 0.996);
+    // чем шероховатее, тем шире размытие
+    float spread = 0.004 + rough * 0.09;
+    vec4 c = texture2D(probe, (cell + p) / vec2(3.0, 2.0));
+    for (int i = 0; i < 4; i++) {
+        float t = float(i) * 1.5708 + 0.7854;
+        vec2 q = clamp(p + vec2(cos(t), sin(t)) * spread, 0.004, 0.996);
+        c += texture2D(probe, (cell + q) / vec2(3.0, 2.0));
+    }
+    c /= 5.0;
+    vec3 seen = pow(c.rgb / max(c.a, 0.001), vec3(2.2)) * 1.5;
+    return mix(sky, seen, c.a * (1.0 - smoothstep(0.3, 0.7, rough)));
+}
+
+// отражение в мокрой дороге: зеркальная картинка, вытянутая по вертикали и подёрнутая рябью
+vec3 wet(float puddle, float dist, vec2 ripple) {
+    vec2 uv = gl_FragCoord.xy * screen.xy;
+    uv += ripple * mix(0.3, 0.07, puddle) / (6.0 + dist);
+    float blur = mix(0.038, 0.004, puddle) * clamp(14.0 / (dist + 6.0), 0.25, 1.0);
+    float jitter = (hash(vec3(gl_FragCoord.xy, 3.0)) - 0.5) * 0.45;
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int i = 0; i < 12; i++) {
+        float t = (float(i) + 0.5 + jitter) / 12.0 * 2.0 - 1.0;
+        float k = 1.0 - abs(t) * 0.7;
+        sum += texture2D(refl, uv + vec2(t * blur * 0.12, t * blur)).rgb * k;
+        total += k;
+    }
+    return pow(sum / total, vec3(2.2)) * 0.72;
 }
 
 vec3 fresnel(float vh, vec3 f0) {
@@ -199,6 +250,7 @@ vec3 aces(vec3 x) {
 
 void main() {
     int m = int(mat + 0.5);
+    // 1 - отражение в асфальте, 2 - грань карты окружения: оба считаются упрощённо
     float mirror = paint.w;
     vec4 tx = texture2D(tex, uv);
     vec3 color = albedo * tx.rgb;
@@ -207,7 +259,7 @@ void main() {
         color = paint.rgb * dot(tx.rgb, vec3(0.3, 0.6, 0.1)) * 1.1;
     }
     if (m == 5) {
-        gl_FragColor = vec4(min(color * 1.15, 1.0) * (mirror > 0.5 ? 0.5 : 1.0), 1.0);
+        gl_FragColor = vec4(min(color * 1.15, 1.0), 1.0);
         return;
     }
     vec3 n = normalize(wn);
@@ -225,7 +277,8 @@ void main() {
     vec3 base = pow(color, vec3(2.2));
 
     // материал: шероховатость, металличность, лак, F0 диэлектрика
-    float rough = 0.55, metal = 0.0, coat = 0.0, f0d = 0.04, alpha = 1.0;
+    float rough = 0.55, metal = 0.0, coat = 0.0, f0d = 0.04, pool = 0.0;
+    vec2 ripple = vec2(0.0);
     if (m == 0) { rough = 0.38; metal = 0.55; coat = 1.0; }
     else if (m == 1) { rough = 0.06; f0d = 0.08; }
     else if (m == 2) { rough = 0.52; }
@@ -258,7 +311,8 @@ void main() {
         f0d = mix(0.035, 0.05, puddle);
         vec2 j = vec2(noise(vec3(wp.xz * 26.0, 3.0)), noise(vec3(wp.xz * 26.0, 4.0))) - 0.5;
         n = normalize(n + vec3(j.x, 0.0, j.y) * 0.55 * fade * (1.0 - puddle));
-        alpha = mix(0.90, 0.62, puddle);
+        pool = puddle;
+        ripple = j;
     }
 
     vec3 diff = base * (1.0 - metal);
@@ -293,19 +347,23 @@ void main() {
         }
     }
     if (mirror > 0.5) {
-        gl_FragColor = vec4(pow(aces(c * 1.2), vec3(1.0 / 2.2)) * 0.6, 1.0);
+        gl_FragColor = vec4(pow(aces(c * 1.2), vec3(1.0 / 2.2)), 1.0);
         return;
     }
     bool detail = cam.w > 0.5 || glow.w > 0.5;
     vec3 r = reflect(-v, n);
-    if (detail) c += env(r, rough) * envBrdf(f0, rough, nv) + diff * hemi * 0.4;
+    if (m == 9) {
+        float fr = 0.035 + 0.965 * pow(1.0 - nv, 4.0);
+        c += wet(pool, dist, ripple) * clamp(mix(fr * 0.6 + 0.04, fr * 0.8 + 0.22, pool), 0.0, 0.65);
+    }
+    if (detail) c += (cam.w > 0.5 ? env(r, rough) : surround(r, rough)) * envBrdf(f0, rough, nv) + diff * hemi * 0.4;
     if (coat > 0.0) {
         vec3 cn = normalize(wn);
         float cv = max(dot(cn, v), 0.001);
         float fc = (0.04 + 0.96 * pow(1.0 - cv, 5.0)) * coat;
         c = c * (1.0 - fc) + sharp + brdf(cn, v, MOON_DIR, vec3(0.0), vec3(0.04), 0.10) * MOON * 2.0;
-        if (detail) c += env(reflect(-v, cn), 0.03) * fc * 1.6;
+        if (detail) c += surround(reflect(-v, cn), 0.03) * fc * 1.6;
     }
-    gl_FragColor = vec4(pow(aces(c * 1.2), vec3(1.0 / 2.2)), alpha);
+    gl_FragColor = vec4(pow(aces(c * 1.2), vec3(1.0 / 2.2)), 1.0);
 }
 "#;

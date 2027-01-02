@@ -189,6 +189,55 @@ pub struct Uniforms {
     pub lamps: [[f32; 4]; 6],
     /// матрица источника теней; заполняется рендерером
     pub light_vp: [f32; 16],
+    /// xy = 1 / размер экрана, z = 1, когда готова карта окружения; заполняется рендерером
+    pub screen: [f32; 4],
+}
+
+/// сторона одной грани карты окружения; грани лежат в атласе 3 x 2
+const FACE: i32 = 256;
+
+/// Грани карты окружения: (вперёд, вправо, вверх). Та же таблица в шейдере.
+const FACES: [[[f32; 3]; 3]; 6] = [
+    [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+    [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+    [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+    [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+    [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    [[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+];
+
+/// Перспектива 90 градусов из точки `o` на грань `face`; вход - с зеркальной осью x.
+fn face_matrix(face: usize, o: V3) -> [f32; 16] {
+    let [f, r, u] = FACES[face].map(|a| v3(a[0], a[1], a[2]));
+    let (near, far) = (1.2f32, 600.0f32);
+    let (a, b) = ((far + near) / (far - near), -2.0 * far * near / (far - near));
+    let row = |d: V3, k: f32, add: f32| [-d.x * k, d.y * k, d.z * k, -d.dot(o) * k + add];
+    let (x, y, z, w) = (row(r, 1.0, 0.0), row(u, 1.0, 0.0), row(f, a, b), row(f, 1.0, 0.0));
+    [x[0], y[0], z[0], w[0], x[1], y[1], z[1], w[1], x[2], y[2], z[2], w[2], x[3], y[3], z[3], w[3]]
+}
+
+/// Текстура с буфером глубины, в которую можно рисовать.
+struct Target {
+    pass: RenderPass,
+    color: TextureId,
+}
+
+fn target(width: u32, height: u32) -> Target {
+    let gl = unsafe { get_internal_gl() };
+    let params = |format| TextureParams { width, height, format, ..Default::default() };
+    let color = gl.quad_context.new_render_texture(params(TextureFormat::RGBA8));
+    let depth = gl.quad_context.new_render_texture(params(TextureFormat::Depth));
+    gl.quad_context.texture_set_filter(color, FilterMode::Linear, MipmapFilterMode::None);
+    gl.quad_context.texture_set_wrap(color, TextureWrap::Clamp, TextureWrap::Clamp);
+    Target { pass: gl.quad_context.new_render_pass(color, Some(depth)), color }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Main,
+    Shadow,
+    Reflection,
+    Probe,
 }
 
 const SHADOW_SIZE: u32 = 2048;
@@ -225,10 +274,14 @@ pub struct Renderer {
     flat: TextureId,
     shadow: ShadowMap,
     light_vp: std::cell::Cell<[f32; 16]>,
-    casting: std::cell::Cell<bool>,
+    state: std::cell::Cell<Pass>,
     pipeline: Pipeline,
-    /// то же с прозрачностью - для мокрой дороги
-    road: Pipeline,
+    /// отражение в мокром асфальте (половина разрешения экрана)
+    reflection: Target,
+    probe: Target,
+    /// какие грани карты окружения уже нарисованы (биты)
+    faces: std::cell::Cell<u8>,
+    screen: (u32, u32),
 }
 
 impl Renderer {
@@ -237,7 +290,7 @@ impl Renderer {
         let fragment = FRAGMENT.replace("LAMP_R", &format!("{LAMP_R:.1}"));
         let f4 = |n: &str| UniformDesc::new(n, UniformType::Float4);
         let meta = ShaderMeta {
-            images: vec!["tex".to_string(), "ntex".to_string(), "smap".to_string()],
+            images: vec!["tex".to_string(), "ntex".to_string(), "smap".to_string(), "refl".to_string(), "probe".to_string()],
             uniforms: UniformBlockLayout {
                 uniforms: vec![
                     UniformDesc::new("view_proj", UniformType::Mat4),
@@ -250,6 +303,7 @@ impl Renderer {
                     f4("cam"),
                     f4("lamps").array(6),
                     UniformDesc::new("light_vp", UniformType::Mat4),
+                    f4("screen"),
                 ],
             },
         };
@@ -265,7 +319,7 @@ impl Renderer {
             .quad_context
             .new_shader(ShaderSource::Glsl { vertex: VERTEX, fragment: DEPTH_FRAGMENT }, depth_meta)
             .expect("шейдер теней не собрался");
-        let mut pipeline = |shader: ShaderId, blend: Option<BlendState>| {
+        let mut pipeline = |shader: ShaderId| {
             gl.quad_context.new_pipeline(
                 &[BufferLayout::default()],
                 &[
@@ -276,11 +330,10 @@ impl Renderer {
                     VertexAttribute::new("ldir", VertexFormat::Byte4),
                 ],
                 shader,
-                PipelineParams { depth_test: Comparison::LessOrEqual, depth_write: true, color_blend: blend, ..Default::default() },
+                PipelineParams { depth_test: Comparison::LessOrEqual, depth_write: true, ..Default::default() },
             )
         };
-        let blend = BlendState::new(Equation::Add, BlendFactor::Value(BlendValue::SourceAlpha), BlendFactor::OneMinusValue(BlendValue::SourceAlpha));
-        let (main, road, depth) = (pipeline(shader, None), pipeline(shader, Some(blend)), pipeline(depth_shader, None));
+        let (main, depth) = (pipeline(shader), pipeline(depth_shader));
         let params = |format| TextureParams { width: SHADOW_SIZE, height: SHADOW_SIZE, format, ..Default::default() };
         let color = gl.quad_context.new_render_texture(params(TextureFormat::RGBA8));
         let z = gl.quad_context.new_render_texture(params(TextureFormat::Depth));
@@ -291,10 +344,50 @@ impl Renderer {
             flat: texture(1, 1, &[128, 128, 255, 255]),
             shadow: ShadowMap { pass, color, pipeline: depth },
             light_vp: std::cell::Cell::new(light_matrix(V3::default())),
-            casting: std::cell::Cell::new(false),
+            state: std::cell::Cell::new(Pass::Main),
             pipeline: main,
-            road,
+            reflection: target(2, 2),
+            probe: target(3 * FACE as u32, 2 * FACE as u32),
+            faces: std::cell::Cell::new(0),
+            screen: (0, 0),
         }
+    }
+
+    /// Подстроить буфер отражений под размер окна.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if (width, height) == self.screen {
+            return;
+        }
+        let gl = unsafe { get_internal_gl() };
+        gl.quad_context.delete_render_pass(self.reflection.pass);
+        self.reflection = target((width / 2).max(2), (height / 2).max(2));
+        self.screen = (width, height);
+    }
+
+    /// Проход отражения в асфальте: та же камера, машины и объекты зеркалятся по высоте.
+    pub fn begin_reflection(&self) {
+        self.begin_pass(Pass::Reflection, self.reflection.pass, PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
+    }
+
+    /// Нарисовать одну грань карты окружения из точки `origin`; вернуть матрицу камеры.
+    pub fn begin_probe(&self, face: usize, origin: V3) -> [f32; 16] {
+        self.begin_pass(Pass::Probe, self.probe.pass, PassAction::Nothing);
+        let gl = unsafe { get_internal_gl() };
+        let (x, y) = ((face as i32 % 3) * FACE, (face as i32 / 3) * FACE);
+        gl.quad_context.apply_viewport(x, y, FACE, FACE);
+        gl.quad_context.apply_scissor_rect(x, y, FACE, FACE);
+        // альфа 0 там, где видно небо: его шейдер считает сам
+        gl.quad_context.clear(Some((0.0, 0.0, 0.0, 0.0)), Some(1.0), None);
+        self.faces.set(self.faces.get() | 1 << face);
+        face_matrix(face, origin)
+    }
+
+    fn begin_pass(&self, state: Pass, target: RenderPass, action: PassAction) {
+        let mut gl = unsafe { get_internal_gl() };
+        gl.flush();
+        self.state.set(state);
+        gl.quad_context.begin_pass(Some(target), action);
+        gl.quad_context.apply_pipeline(&self.pipeline);
     }
 
     /// Начать проход теней вокруг `focus`; дальше `draw` рисует глубину.
@@ -302,18 +395,13 @@ impl Renderer {
         let mut gl = unsafe { get_internal_gl() };
         gl.flush();
         self.light_vp.set(light_matrix(focus));
-        self.casting.set(true);
+        self.state.set(Pass::Shadow);
         gl.quad_context.begin_pass(Some(self.shadow.pass), PassAction::clear_color(1.0, 1.0, 1.0, 1.0));
         gl.quad_context.apply_pipeline(&self.shadow.pipeline);
     }
 
     pub fn light_vp(&self) -> [f32; 16] {
         self.light_vp.get()
-    }
-
-    pub fn end_shadow(&self) {
-        self.end();
-        self.casting.set(false);
     }
 
     /// Начать пачку отрисовок: всё накопленное macroquad рисуется раньше.
@@ -324,21 +412,22 @@ impl Renderer {
         gl.quad_context.apply_pipeline(&self.pipeline);
     }
 
-    /// Переключиться на полупрозрачную дорогу (внутри `begin`/`end`) и обратно.
-    pub fn blend(&self, on: bool) {
-        let gl = unsafe { get_internal_gl() };
-        gl.quad_context.apply_pipeline(if on { &self.road } else { &self.pipeline });
-    }
-
     pub fn draw(&self, m: &Model, u: &Uniforms) {
         let gl = unsafe { get_internal_gl() };
         let b = &m.bindings;
         let (tex, ntex) = m.tex.unwrap_or((self.white, self.flat));
-        // в проходе теней саму карту теней читать нельзя
-        let shadow = if self.casting.get() { self.white } else { self.shadow.color };
-        gl.quad_context.apply_bindings_from_slice(&b.vertex_buffers, b.index_buffer, &[tex, ntex, shadow]);
+        // в проход нельзя читать текстуру, в которую он рисует
+        let state = self.state.get();
+        let shadow = if state == Pass::Shadow { self.white } else { self.shadow.color };
+        let (reflection, probe) = match state {
+            Pass::Main => (self.reflection.color, self.probe.color),
+            _ => (self.white, self.white),
+        };
+        gl.quad_context.apply_bindings_from_slice(&b.vertex_buffers, b.index_buffer, &[tex, ntex, shadow, reflection, probe]);
         let mut u = *u;
         u.light_vp = self.light_vp.get();
+        let ready = if self.faces.get() == 0b11_1111 { 1.0 } else { 0.0 };
+        u.screen = [1.0 / self.screen.0.max(1) as f32, 1.0 / self.screen.1.max(1) as f32, ready, 0.0];
         gl.quad_context.apply_uniforms(UniformsSource::table(&u));
         gl.quad_context.draw(0, m.count, 1);
     }
@@ -346,5 +435,6 @@ impl Renderer {
     pub fn end(&self) {
         let gl = unsafe { get_internal_gl() };
         gl.quad_context.end_render_pass();
+        self.state.set(Pass::Main);
     }
 }
