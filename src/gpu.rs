@@ -2,25 +2,42 @@
 //!
 //! Геометрия загружается в видеопамять один раз, свет считается в шейдере
 //! (те же формулы, что в `light::shade_car`).
-use crate::light::{LAMP_I, LAMP_R};
+use crate::light::LAMP_R;
 use crate::math::*;
+use crate::shaders::{FRAGMENT, VERTEX};
 use macroquad::miniquad::*;
 use macroquad::window::get_internal_gl;
 use std::collections::HashMap;
 
 /// Материалы (совпадают с `tools/blender/common.py`).
-pub const M_EMISSIVE: f32 = 5.0;
+pub const M_EMISSIVE: u8 = 5;
+pub const M_ASPHALT: u8 = 9;
 /// Откуда берётся цвет вершины: свой, кузов, диски, неон, окна зданий.
 pub const T_WINDOW: u8 = 4;
 
-#[derive(Clone, Copy)]
+/// Вершина в том виде, в каком уходит в видеопамять (28 байт).
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Vtx {
     pub pos: [f32; 3],
-    /// нормаль + материал
-    pub nm: [f32; 4],
-    /// цвет + режим окраски
-    pub col: [f32; 4],
+    /// нормаль (-1..1 -> 1..255) и материал
+    pub nm: [u8; 4],
+    /// цвет (половинный масштаб, чтобы множители краски могли быть > 1) и режим окраски
+    pub col: [u8; 4],
+    /// запечённая освещённость от фонарей, масштаб 1/4
+    pub lit: [u8; 4],
+    /// направление на главный фонарь
+    pub ldir: [u8; 4],
+}
+
+pub fn pack_dir(d: V3) -> [u8; 3] {
+    let f = |x: f32| (x * 127.0 + 128.0).round().clamp(0.0, 255.0) as u8;
+    [f(d.x), f(d.y), f(d.z)]
+}
+
+pub fn unpack_dir(b: [u8; 4]) -> V3 {
+    let f = |x: u8| (x as f32 - 128.0) / 127.0;
+    v3(f(b[0]), f(b[1]), f(b[2]))
 }
 
 /// Меш в оперативной памяти (для склейки статичного мира).
@@ -46,16 +63,22 @@ pub fn parse(data: &[u8]) -> HashMap<String, Geo> {
         let len = u(take(4));
         let name = String::from_utf8_lossy(take(len)).into_owned();
         let (nv, ni) = (u(take(4)), u(take(4)));
-        let v = take(nv * 20)
-            .chunks_exact(20)
+        // "u:" - вершины машин с UV (24 байта); UV едут в атрибуте `lit`
+        let (name, size) = match name.strip_prefix("u:") {
+            Some(n) => (n.to_string(), 24),
+            None => (name, 20),
+        };
+        let v = take(nv * size)
+            .chunks_exact(size)
             .map(|c| {
                 let f = |k: usize| f32::from_le_bytes([c[k], c[k + 1], c[k + 2], c[k + 3]]);
-                let n = |k: usize| c[k] as i8 as f32 / 127.0;
+                let n = |k: usize| (c[k] as i8 as i16 + 128) as u8;
                 Vtx {
                     pos: [f(0), f(4), f(8)],
-                    nm: [n(12), n(13), n(14), c[15] as f32],
-                    // цвет хранится с половинным масштабом, чтобы множители краски могли быть > 1
-                    col: [c[16] as f32 / 127.5, c[17] as f32 / 127.5, c[18] as f32 / 127.5, c[19] as f32],
+                    nm: [n(12), n(13), n(14), c[15]],
+                    col: [c[16], c[17], c[18], c[19]],
+                    lit: if size == 24 { [c[20], c[21], c[22], c[23]] } else { [0; 4] },
+                    ldir: [128; 4],
                 }
             })
             .collect();
@@ -66,6 +89,10 @@ pub fn parse(data: &[u8]) -> HashMap<String, Geo> {
 }
 
 pub fn load(name: &str) -> HashMap<String, Geo> {
+    parse(&read(name))
+}
+
+fn read(name: &str) -> Vec<u8> {
     let mut paths = vec![std::path::PathBuf::from("assets")];
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
         paths.push(dir.join("assets"));
@@ -73,14 +100,39 @@ pub fn load(name: &str) -> HashMap<String, Geo> {
     paths.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets"));
     for p in paths.iter() {
         if let Ok(data) = std::fs::read(p.join(name)) {
-            return parse(&data);
+            return data;
         }
     }
     panic!("не найден файл assets/{name}");
 }
 
+fn texture(width: u32, height: u32, rgba: &[u8]) -> TextureId {
+    let gl = unsafe { get_internal_gl() };
+    let params = TextureParams {
+        width,
+        height,
+        wrap: TextureWrap::Clamp,
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mipmap_filter: MipmapFilterMode::Linear,
+        allocate_mipmaps: true,
+        ..Default::default()
+    };
+    let t = gl.quad_context.new_texture_from_data_and_format(rgba, params);
+    gl.quad_context.texture_generate_mipmaps(t);
+    t
+}
+
+/// Атлас текстур машины из `assets/`.
+pub fn load_texture(name: &str) -> TextureId {
+    let img = macroquad::texture::Image::from_file_with_format(&read(name), Some(macroquad::prelude::ImageFormat::Png)).expect("повреждена текстура");
+    texture(img.width as u32, img.height as u32, &img.bytes)
+}
+
 /// Меш в видеопамяти.
 pub struct Model {
+    /// свой атлас; без него рисуется белым
+    pub tex: Option<TextureId>,
     bindings: Bindings,
     count: i32,
     pub center: V3,
@@ -105,7 +157,7 @@ impl Model {
         let vb = gl.quad_context.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&g.v));
         let ib = gl.quad_context.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&g.i));
         let bindings = Bindings { vertex_buffers: vec![vb], index_buffer: ib, images: vec![] };
-        Some(Model { bindings, count: g.i.len() as i32, center, radius })
+        Some(Model { tex: None, bindings, count: g.i.len() as i32, center, radius })
     }
 }
 
@@ -132,113 +184,25 @@ pub struct Uniforms {
     pub rim: [f32; 4],
     /// неон, w = блики и отражения (0/1)
     pub glow: [f32; 4],
+    /// камера, w = 1 для статичного мира (свет запечён)
     pub cam: [f32; 4],
     pub lamps: [[f32; 4]; 6],
 }
 
-const VERTEX: &str = r#"#version 100
-attribute vec3 pos;
-attribute vec4 nm;
-attribute vec4 col;
-uniform mat4 view_proj;
-uniform vec4 r0, r1, r2, paint, rim, glow;
-varying vec3 wp;
-varying vec3 wn;
-varying vec3 albedo;
-varying float mat;
-void main() {
-    vec4 p = vec4(pos, 1.0);
-    vec3 w = vec3(dot(r0, p), dot(r1, p), dot(r2, p));
-    // учитываем неравномерный масштаб (колёса): нормаль делим на квадрат масштаба
-    vec3 nl = nm.xyz / (r0.xyz * r0.xyz + r1.xyz * r1.xyz + r2.xyz * r2.xyz);
-    vec3 n = vec3(dot(r0.xyz, nl), dot(r1.xyz, nl), dot(r2.xyz, nl));
-    if (paint.w > 0.5) { w.y = -w.y; n.y = -n.y; }
-    int t = int(col.a + 0.5);
-    albedo = col.rgb;
-    if (t == 1) albedo = paint.rgb * col.rgb;
-    else if (t == 2) albedo = rim.rgb * col.rgb;
-    else if (t == 3) albedo = glow.rgb;
-    else if (t == 4) albedo = paint.rgb * col.rgb;
-    wp = w;
-    wn = n;
-    mat = nm.w;
-    gl_Position = view_proj * vec4(-w.x, w.y, w.z, 1.0);
-}
-"#;
-
-const FRAGMENT: &str = r#"#version 100
-precision highp float;
-uniform vec4 paint, rim, glow, cam;
-uniform vec4 lamps[6];
-varying vec3 wp;
-varying vec3 wn;
-varying vec3 albedo;
-varying float mat;
-const vec3 MOON = vec3(0.38, 0.45, 0.70);
-const vec3 LAMP = vec3(1.0, 0.78, 0.52);
-vec3 env(vec3 r, vec3 m) {
-    vec3 c = r.y > 0.0 ? mix(vec3(0.22, 0.15, 0.16), vec3(0.015, 0.025, 0.07), sqrt(r.y)) : vec3(0.05, 0.045, 0.06);
-    // светлая полоса у горизонта - витрины и огни города на лаке
-    c += vec3(0.20, 0.14, 0.12) * pow(max(1.0 - abs(r.y - 0.12) * 5.0, 0.0), 2.0);
-    return c + MOON * pow(max(dot(r, m), 0.0), 220.0) * 3.0;
-}
-void main() {
-    int m = int(mat + 0.5);
-    if (m == 5) {
-        float k = paint.w > 0.5 ? 0.5 : 1.0;
-        gl_FragColor = vec4(min(albedo, 1.0) * k, 1.0);
-        return;
-    }
-    vec3 moon = normalize(vec3(-0.35, 0.75, -0.55));
-    vec3 n = normalize(wn);
-    vec3 v = normalize(cam.xyz - wp);
-    if (dot(n, v) < -0.25) n = -n;
-    vec3 light = mix(vec3(0.05, 0.04, 0.05), vec3(0.10, 0.13, 0.24), n.y * 0.5 + 0.5) + MOON * max(dot(n, moon), 0.0);
-    // (сила блика, резкость, отражение, отражение "в лоб")
-    vec4 p = m == 0 ? vec4(0.9, 70.0, 0.40, 0.05) : m == 1 ? vec4(1.0, 160.0, 0.95, 0.12) :
-             m == 2 ? vec4(0.15, 12.0, 0.06, 0.04) : m == 3 ? vec4(0.05, 8.0, 0.0, 0.0) : vec4(1.0, 90.0, 0.55, 0.45);
-    bool detail = glow.w > 0.5;
-    vec3 spec = vec3(0.0);
-    if (detail) spec += MOON * pow(max(dot(n, normalize(moon + v)), 0.0), p.y) * p.x * 2.0;
-    int count = int(rim.w + 0.5);
-    for (int i = 0; i < 6; i++) {
-        if (i >= count) break;
-        vec3 d = lamps[i].xyz - wp;
-        float dist = length(d);
-        if (dist >= LAMP_R) continue;
-        vec3 l = d / dist;
-        float a = 1.0 - dist / LAMP_R;
-        float w = dot(n, l) * 0.5 + 0.5;
-        light += LAMP * LAMP_I * a * a * w * w;
-        if (detail) spec += LAMP * pow(max(dot(n, normalize(l + v)), 0.0), p.y) * p.x * LAMP_I * a * a * 1.5;
-    }
-    vec3 c = albedo * light;
-    if (paint.w > 0.5) {
-        gl_FragColor = vec4(min(c, 1.0) * 0.5, 1.0);
-        return;
-    }
-    if (detail && p.z > 0.0) {
-        vec3 r = reflect(-v, n);
-        float f = (p.w + (1.0 - p.w) * pow(1.0 - max(dot(n, v), 0.0), 5.0)) * p.z;
-        vec3 e = env(r, moon);
-        if (m == 4) e *= albedo * 2.0;
-        c = mix(c, e, f);
-    }
-    gl_FragColor = vec4(min(c + spec, 1.0), 1.0);
-}
-"#;
-
 pub struct Renderer {
+    white: TextureId,
     pipeline: Pipeline,
+    /// то же с прозрачностью - для мокрой дороги
+    road: Pipeline,
 }
 
 impl Renderer {
     pub fn new() -> Renderer {
         let gl = unsafe { get_internal_gl() };
-        let fragment = FRAGMENT.replace("LAMP_R", &format!("{LAMP_R:.1}")).replace("LAMP_I", &format!("{LAMP_I:.1}"));
+        let fragment = FRAGMENT.replace("LAMP_R", &format!("{LAMP_R:.1}"));
         let f4 = |n: &str| UniformDesc::new(n, UniformType::Float4);
         let meta = ShaderMeta {
-            images: vec![],
+            images: vec!["tex".to_string()],
             uniforms: UniformBlockLayout {
                 uniforms: vec![
                     UniformDesc::new("view_proj", UniformType::Mat4),
@@ -257,17 +221,22 @@ impl Renderer {
             .quad_context
             .new_shader(ShaderSource::Glsl { vertex: VERTEX, fragment: &fragment }, meta)
             .expect("шейдер не собрался");
-        let pipeline = gl.quad_context.new_pipeline(
-            &[BufferLayout::default()],
-            &[
-                VertexAttribute::new("pos", VertexFormat::Float3),
-                VertexAttribute::new("nm", VertexFormat::Float4),
-                VertexAttribute::new("col", VertexFormat::Float4),
-            ],
-            shader,
-            PipelineParams { depth_test: Comparison::LessOrEqual, depth_write: true, ..Default::default() },
-        );
-        Renderer { pipeline }
+        let mut pipeline = |blend: Option<BlendState>| {
+            gl.quad_context.new_pipeline(
+                &[BufferLayout::default()],
+                &[
+                    VertexAttribute::new("pos", VertexFormat::Float3),
+                    VertexAttribute::new("nm", VertexFormat::Byte4),
+                    VertexAttribute::new("col", VertexFormat::Byte4),
+                    VertexAttribute::new("lit", VertexFormat::Byte4),
+                    VertexAttribute::new("ldir", VertexFormat::Byte4),
+                ],
+                shader,
+                PipelineParams { depth_test: Comparison::LessOrEqual, depth_write: true, color_blend: blend, ..Default::default() },
+            )
+        };
+        let blend = BlendState::new(Equation::Add, BlendFactor::Value(BlendValue::SourceAlpha), BlendFactor::OneMinusValue(BlendValue::SourceAlpha));
+        Renderer { white: texture(1, 1, &[255; 4]), pipeline: pipeline(None), road: pipeline(Some(blend)) }
     }
 
     /// Начать пачку отрисовок: всё накопленное macroquad рисуется раньше.
@@ -278,9 +247,16 @@ impl Renderer {
         gl.quad_context.apply_pipeline(&self.pipeline);
     }
 
+    /// Переключиться на полупрозрачную дорогу (внутри `begin`/`end`) и обратно.
+    pub fn blend(&self, on: bool) {
+        let gl = unsafe { get_internal_gl() };
+        gl.quad_context.apply_pipeline(if on { &self.road } else { &self.pipeline });
+    }
+
     pub fn draw(&self, m: &Model, u: &Uniforms) {
         let gl = unsafe { get_internal_gl() };
-        gl.quad_context.apply_bindings(&m.bindings);
+        let b = &m.bindings;
+        gl.quad_context.apply_bindings_from_slice(&b.vertex_buffers, b.index_buffer, &[m.tex.unwrap_or(self.white)]);
         gl.quad_context.apply_uniforms(UniformsSource::table(u));
         gl.quad_context.draw(0, m.count, 1);
     }

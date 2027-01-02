@@ -29,7 +29,7 @@ impl Save {
             rim: 0,
             rimstyle: 1,
             glow: 0,
-            spoiler: 2,
+            spoiler: 0,
             tune: [Tune::default(); KIND_COUNT],
         }
     }
